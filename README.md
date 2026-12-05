@@ -5,11 +5,15 @@ No jailbreak and no App Store: the deck runs in Safari, even on an iPhone 4S stu
 
 ![An iPhone 4S on a desk stand running OldPhoneDeck](docs/desk.jpg)
 
-| The deck | Take note | Pick your apps |
-|---|---|---|
-| ![Deck](docs/deck.jpg) | ![Take note](docs/take-note.jpg) | ![Pick apps](docs/pick-apps.jpg) |
+| iPad mini | iPhone 17 |
+|---|---|
+| ![The Home page on an iPad mini: clock and weather, now playing, agenda, Mac stats, controls, network speed, batteries and a dock](docs/ipad.jpg) | ![The Home page on an iPhone in landscape: clock, now playing, apps with badges, batteries and network speed](docs/iphone.jpg) |
 
-*Screenshots are from version 1; version 2 adds pages, widgets and the Command Center.*
+| iPhone 4S | Command Center on the Mac |
+|---|---|
+| ![The Home page on an iPhone 4S: eight apps and a now-playing bar](docs/iphone-4s.jpg) | ![The Command Center: devices and pages on the left, a live preview of the iPhone 4S, and the app library to drag from](docs/command-center.jpg) |
+
+*Screenshots show made-up demo data.*
 
 ## What's new in version 2
 
