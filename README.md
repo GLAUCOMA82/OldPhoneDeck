@@ -3,7 +3,7 @@
 **Turn an old iPhone (or any iPhone or iPad) into a Stream Deck–style control panel for your Mac.**
 No jailbreak and no App Store: the deck runs in Safari, even on an iPhone 4S stuck on iOS 9.
 
-![An iPhone 4S on a desk stand running OldPhoneDeck](docs/desk.jpg)
+![An iPhone 4S on a stand under the monitor, plugged in by USB and running the deck](docs/desk.jpg)
 
 | iPad mini | iPhone 17 |
 |---|---|
