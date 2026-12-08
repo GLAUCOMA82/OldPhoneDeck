@@ -116,6 +116,7 @@
     ink:           { label: 'Notes', g: 'note', tint: '#FFCC00', sizes: 'wmtl', desc: 'Write with Apple Pencil; it becomes a note in Apple Notes (handwriting read on the Mac).' },
     claude:        { label: 'Claude', g: 'claude', tint: '#D97757', sizes: 'wmtl', desc: 'Ask a question, take a note, or open a project in Claude Code.' },
     youtube:       { label: 'YouTube', g: 'youtube', tint: '#FF0033', sizes: 'swml', desc: 'Mirrors the video playing in Chrome or Safari; play, seek, volume and tabs.' },
+    claudecode:    { label: 'Claude Code', g: 'terminal', tint: '#D97757', sizes: 'swmtl', desc: 'Your running Claude Code sessions: working, waiting for you, or done.' },
     camera:        { label: 'Camera & Mic', g: 'camera', tint: '#8E8E93', sizes: 'ml', modern: true, desc: 'Use this phone as the Mac’s webcam and mic.' }
   };
 
@@ -1127,6 +1128,73 @@
       var id = +r.getAttribute('data-chat');
       if (pane) { selected = id; ctx.deck.waPane(pane, id); } else ctx.deck.waOpen(id);
     });
+    fetch();
+    return { update: fetch };
+  };
+
+  // Claude Code monitor: live sessions from ~/.claude/sessions. A session that starts waiting for you shows a banner.
+  var CC_STATE = { busy: ['Working', 'busy'], waiting: ['Needs you', 'wait'], idle: ['Ready', 'idle'] };
+  var ccSeen = null;   // pid → status, shared so several monitor tiles alert only once
+  function ccInfo(c) {
+    var st = CC_STATE[c.status] || [c.status || 'Unknown', 'idle'];
+    return { label: st[0] + (c.status === 'waiting' && c.waitingFor ? ': ' + c.waitingFor : ''), cls: st[1] };
+  }
+  function ccMoney(v) { return v > 0 ? ' · $' + (v >= 10 ? v.toFixed(0) : v.toFixed(2)) : ''; }
+  W.claudecode = function (e, s, ctx) {
+    var small = s === 's' || s === 'w', big = s === 'l' || s === 't';
+    e.innerHTML = (small ? '' : '<div class="row" style="-webkit-flex:none;flex:none"><h3 class="grow" style="margin:0">Claude Code</h3><span class="cc-sum"></span></div>') +
+      '<div class="list grow cc-list"></div>';
+    var list = q(e, '.cc-list'), sum = q(e, '.cc-sum'), last = 0, key = '';
+    var n = s === 'w' ? 2 : rows(ctx, big ? 3.1 : 2.6, 2.2);
+    if (small) list.style.cssText = 'display:-webkit-flex;display:flex;-webkit-flex-direction:column;flex-direction:column;-webkit-justify-content:center;justify-content:center';
+    function counts(all) {
+      var c = { busy: 0, waiting: 0, idle: 0 };
+      each(all, function (x) { if (c[x.status] !== undefined) c[x.status]++; else c.idle++; });
+      return c;
+    }
+    function alert(all) {
+      var now = {};
+      each(all, function (x) {
+        now[x.pid] = x.status;
+        if (ccSeen && x.status === 'waiting' && ccSeen[x.pid] !== 'waiting') {
+          deckToast('Claude Code · ' + x.name + ' needs you');
+          if (navigator.vibrate) navigator.vibrate([150, 80, 150]);
+        } else if (ccSeen && x.status === 'idle' && ccSeen[x.pid] === 'busy') deckToast('Claude Code · ' + x.name + ' finished');
+      });
+      ccSeen = now;
+    }
+    function paint(j) {
+      var all = j.sessions || [], k = JSON.stringify(all) + Math.floor(Date.now() / 30000);
+      if (k === key) return; key = k;
+      var c = counts(all);
+      if (sum) sum.innerHTML = c.waiting ? '<b class="cc-t wait">' + c.waiting + ' waiting</b>' : c.busy ? '<b class="cc-t busy">' + c.busy + ' working</b>' : '';
+      if (!all.length) { list.innerHTML = '<div class="empty">No Claude Code sessions running</div>'; return; }
+      if (s === 's') {   // one glance: the most urgent state and how many
+        var cls = c.waiting ? 'wait' : c.busy ? 'busy' : 'idle';
+        var txt = c.waiting ? c.waiting + ' need' + (c.waiting > 1 ? '' : 's') + ' you' : c.busy ? c.busy + ' working' : 'All ready';
+        list.innerHTML = '<div class="cc-big ' + cls + '"><i class="cc-dot ' + cls + '"></i>' + txt + '</div>' +
+          '<div class="nb ell">' + esc(all[0].name) + ' · ' + all.length + ' session' + (all.length > 1 ? 's' : '') + '</div>';
+        return;
+      }
+      list.innerHTML = all.slice(0, n).map(function (x) {
+        var inf = ccInfo(x);
+        return '<div class="cc-row row"><i class="cc-dot ' + inf.cls + '"></i><div class="grow" style="min-width:0">' +
+          '<div class="row"><span class="nt ell grow">' + esc(x.name) + '</span><span class="na">' + (x.since ? ago(x.since) : '') + '</span></div>' +
+          '<div class="nb ell"><b class="cc-t ' + inf.cls + '">' + esc(inf.label) + '</b>' + esc(ccMoney(x.cost)) + '</div>' +
+          (big && x.last ? '<div class="nb ell cc-last">' + esc(x.last) + '</div>' : '') + '</div></div>';
+      }).join('') + (all.length > n && s !== 'w' ? '<div class="nb">+' + (all.length - n) + ' more</div>' : '');
+    }
+    function fetch() {
+      if (ctx.edit) {
+        if (!key) paint({ sessions: [
+          { pid: 1, name: 'my-project', status: 'waiting', waitingFor: 'permission prompt', since: Date.now() - 60000, cost: 1.2, last: 'Can I run the tests?' },
+          { pid: 2, name: 'website', status: 'busy', since: Date.now() - 300000, cost: 0.4, last: 'Updating the header…' },
+          { pid: 3, name: 'notes', status: 'idle', since: Date.now() - 3600000, cost: 2.5, last: 'Done.' }] });
+        return;
+      }
+      if (Date.now() - last < 2500) return; last = Date.now();
+      api.json('/claudecode', '', function (j) { if (j) { alert(j.sessions || []); paint(j); } });
+    }
     fetch();
     return { update: fetch };
   };
