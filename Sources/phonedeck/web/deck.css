@@ -582,3 +582,18 @@
    iPad Safari reloads the page when there are too many). */
 .pd .page.far { visibility: hidden; }
 .pd.fx .page.far .tile { -webkit-backdrop-filter: none; backdrop-filter: none; }
+
+/* Claude Code monitor */
+.pd .cc-row { padding: .32em 0; }
+.pd .cc-row .nt { font-size: .88em; font-weight: 600; } .pd .cc-row .nb { font-size: .78em; color: var(--label2); }
+.pd .cc-row .na { font-size: .68em; color: var(--label2); margin-left: .4em; -webkit-flex: none; flex: none; }
+.pd .cc-last { opacity: .8; }
+.pd .cc-dot { display: inline-block; width: .62em; height: .62em; margin: 0 .6em 0 .1em; border-radius: 50%; background: var(--green); -webkit-flex: none; flex: none; }
+.pd .cc-dot.busy { background: var(--orange); -webkit-animation: pd-ccpulse 1.2s ease-in-out infinite; animation: pd-ccpulse 1.2s ease-in-out infinite; }
+.pd .cc-dot.wait { background: var(--red); box-shadow: 0 0 0 .2em rgba(255, 66, 69, .3); }
+.pd .cc-t { font-weight: 600; color: var(--green); } .pd .cc-t.busy { color: var(--orange); } .pd .cc-t.wait { color: var(--red); }
+.pd .cc-sum { font-size: .72em; margin-left: .6em; -webkit-flex: none; flex: none; }
+.pd .cc-big { font-size: 1.15em; font-weight: 700; display: -webkit-flex; display: flex; -webkit-align-items: center; align-items: center; color: var(--green); }
+.pd .cc-big.busy { color: var(--orange); } .pd .cc-big.wait { color: var(--red); }
+@-webkit-keyframes pd-ccpulse { 50% { opacity: .35; } }
+@keyframes pd-ccpulse { 50% { opacity: .35; } }
