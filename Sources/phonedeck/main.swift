@@ -154,6 +154,7 @@ let notifications = Notifications()
 notifications.start()
 let youtube = YouTube()
 let whatsapp = WhatsApp()
+let claudeCode = ClaudeCode()
 var clients: [String: [String: Any]] = [:]   // deck kind → last seen, page; touched only on server.queue
 
 // MARK: Routes
@@ -289,6 +290,11 @@ let routes: (HTTPRequest, HTTPConnection) -> Void = { req, conn in
         DispatchQueue.global().async {
             let r = Ink.save(png)
             server.queue.async { conn.respondJSON(["ok": r.ok, "text": r.text]) }
+        }
+    case ("GET", "/claudecode"):
+        DispatchQueue.global().async {
+            let r = claudeCode.snapshot()
+            server.queue.async { conn.respondJSON(r) }
         }
     case ("GET", "/whatsapp/chats"):
         let limit = min(30, Int(p["limit"] ?? "") ?? 8)
