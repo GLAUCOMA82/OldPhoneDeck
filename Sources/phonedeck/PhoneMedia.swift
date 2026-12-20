@@ -1,10 +1,12 @@
 import AVFoundation
 import CoreAudio
+import ImageIO
 import Network
 
 /// Receives camera + mic from the PhoneCam iOS app on port+1.
 /// Wire format per message: 1 byte type | 4 bytes big-endian length | payload.
-///   'H' token  ·  'V' JPEG frame  ·  'A' 16 kHz mono s16le PCM
+///   'H' token  ·  'V' JPEG frame  ·  'A' 16 kHz mono s16le PCM  ·  'P' the phone can play sound
+/// To a phone that sent 'P':  'S' 24 kHz mono s16le PCM to play  ·  'X' stop playing
 final class PhoneMediaServer {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "phone-media")
@@ -19,6 +21,75 @@ final class PhoneMediaServer {
     private var _latestFrame: Data?
     private var _lastFrameAt = Date.distantPast
     var onFrame: ((Data) -> Void)?
+    var onMic: ((Data) -> Void)?           // the phone's mic, while its switch is on
+    private var speaker: NWConnection?     // the phone that can play sound; guarded by lock
+
+    /// Plays sound on the phone's loudspeaker; false when no connected phone can.
+    func playOnPhone(_ pcm: Data) -> Bool {
+        lock.lock(); let c = speaker; lock.unlock()
+        guard let c else { return false }
+        var i = pcm.startIndex
+        while i < pcm.endIndex {   // quarter-second pieces, so 'X' doesn't wait behind a long sentence
+            let j = min(i + 12000, pcm.endIndex); PhoneMediaServer.send("S", pcm[i..<j], to: c); i = j
+        }
+        return true
+    }
+    func hushPhone() { lock.lock(); let c = speaker; lock.unlock(); if let c { PhoneMediaServer.send("X", Data(), to: c) } }
+    var phoneCanPlay: Bool { lock.lock(); defer { lock.unlock() }; return speaker != nil }
+    private static func send(_ type: Character, _ payload: Data, to c: NWConnection) {
+        let n = UInt32(payload.count)
+        c.send(content: Data([type.asciiValue!, UInt8(n >> 24), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255)]) + payload, completion: .contentProcessed { _ in })
+    }
+
+    // The Webcam page's switches. They work here on the Mac, whatever the phone sends: with the camera off, every
+    // viewer (OBS included) gets a black picture instead of a frozen last frame; with the mic off, nothing is played.
+    // Saved, so something switched off stays off after PhoneDeck restarts.
+    private var _cameraOn = UserDefaults.standard.object(forKey: "webcamOn") as? Bool ?? true
+    private var _micOn = UserDefaults.standard.object(forKey: "webcamMicOn") as? Bool ?? true
+    private var _micLevel = UserDefaults.standard.object(forKey: "webcamMicLevel") as? Double ?? 0.5
+    private let startedAt = Int(Date().timeIntervalSince1970)   // a new value tells open previews to reconnect
+    private var blackFrame: Data?          // same size as the phone's frames; guarded by lock
+
+    func setCamera(_ on: Bool) {
+        lock.lock()
+        _cameraOn = on
+        if !on, let last = _latestFrame { blackFrame = PhoneMediaServer.black(like: last); _latestFrame = blackFrame }
+        let black = on ? nil : _latestFrame
+        lock.unlock()
+        UserDefaults.standard.set(on, forKey: "webcamOn")
+        if let black { onFrame?(black) }
+    }
+    func setMic(_ on: Bool) {
+        lock.lock(); _micOn = on; if !on { recentPCM.removeAll() }; lock.unlock()
+        UserDefaults.standard.set(on, forKey: "webcamMicOn")
+    }
+    /// 0–1: 0.5 plays the mic as the phone sends it, 1 is twice as loud.
+    func setMicLevel(_ level: Double) {
+        let v = level.isFinite ? max(0, min(1, level)) : 0.5
+        lock.lock(); _micLevel = v; lock.unlock()
+        UserDefaults.standard.set(v, forKey: "webcamMicLevel")
+    }
+
+    /// For the Webcam page: the switches, and whether the phone is sending picture and sound.
+    var webcamStatus: [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        return ["camera": _cameraOn, "mic": _micOn, "micLevel": _micLevel, "run": startedAt,
+                "cameraLive": Date().timeIntervalSince(_lastFrameAt) < 2, "micLive": Date().timeIntervalSince(_lastAudioAt) < 2]
+    }
+
+    private static func black(like jpeg: Data) -> Data? {
+        var w = 640, h = 480
+        if let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
+           let info = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let pw = info[kCGImagePropertyPixelWidth] as? Int, let ph = info[kCGImagePropertyPixelHeight] as? Int { w = pw; h = ph }
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let out = NSMutableData()
+        guard let img = ctx.makeImage(), let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, img, nil)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
+    }
 
     var latestFrame: Data? { lock.lock(); defer { lock.unlock() }; return _latestFrame }
     /// True while frames are arriving (used by /info so the phone UI can show "live").
@@ -61,11 +132,17 @@ final class PhoneMediaServer {
     func handle(type: UInt8, payload: Data) {
         switch type {
         case UInt8(ascii: "V"):
-            lock.lock(); _latestFrame = payload; _lastFrameAt = Date(); lock.unlock()
-            onFrame?(payload)
+            lock.lock()
+            _lastFrameAt = Date()
+            if !_cameraOn, blackFrame == nil { blackFrame = PhoneMediaServer.black(like: payload) }
+            let frame = _cameraOn ? payload : blackFrame
+            if let frame { _latestFrame = frame }
+            lock.unlock()
+            if let frame { onFrame?(frame) }
         case UInt8(ascii: "A"):
             lock.lock()
             _audioChunks += 1; _lastAudioAt = Date()
+            guard _micOn else { lock.unlock(); return }
             recentPCM.append(payload)
             if recentPCM.count > 320_000 { recentPCM.removeFirst(recentPCM.count - 320_000) }
             // The device can be missing when PhoneDeck starts (opened at login before the audio system has
@@ -75,9 +152,10 @@ final class PhoneMediaServer {
                 audio = AudioOut(deviceMatch: micDevice, quiet: true)
                 if let audio { print("Phone mic now plays into \(audio.deviceName)") }
             }
-            let out = audio
+            let out = audio, gain = Float(_micLevel * 2)
             lock.unlock()
-            out?.play(pcm16: payload)
+            out?.play(pcm16: payload, gain: gain)
+            onMic?(payload)
         default:
             break
         }
@@ -146,9 +224,11 @@ final class PhoneMediaServer {
                         print("PhoneCam connected from \(conn.endpoint)")
                         continue
                     }
+                    if type == UInt8(ascii: "P") { self.lock.lock(); self.speaker = conn; self.lock.unlock(); continue }
                     self.handle(type: type, payload: payload)
                 }
                 if done || error != nil {
+                    self.lock.lock(); if self.speaker === conn { self.speaker = nil }; self.lock.unlock()
                     if authed { print("PhoneCam disconnected") }
                     return conn.cancel()
                 }
@@ -232,7 +312,7 @@ final class AudioOut {
         }
     }
 
-    func play(pcm16 data: Data) {
+    func play(pcm16 data: Data, gain: Float = 1) {
         let frames = data.count / 2
         guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
         lock.lock()
@@ -245,7 +325,7 @@ final class AudioOut {
         data.withUnsafeBytes { raw in
             let s = raw.bindMemory(to: Int16.self)
             var peak: Float = 0
-            for i in 0..<frames { out[i] = Float(Int16(littleEndian: s[i])) / 32768; peak = max(peak, abs(out[i])) }
+            for i in 0..<frames { let v = Float(Int16(littleEndian: s[i])) / 32768; peak = max(peak, abs(v)); out[i] = max(-1, min(1, v * gain)) }
             lock.lock(); inputPeak = max(inputPeak, peak); lock.unlock()
         }
         player.scheduleBuffer(buf) { [weak self] in

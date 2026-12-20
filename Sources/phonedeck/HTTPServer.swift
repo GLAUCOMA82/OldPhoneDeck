@@ -37,6 +37,8 @@ final class HTTPConnection {
     private var buffer = Data()
     private let maxBody = 512 * 1024 * 1024
     private var sending = false
+    var frameInterval = 0.0                 // seconds between frames for this viewer (0 = every frame)
+    private var lastFrameSent = Date.distantPast
     var onClose: (() -> Void)?
 
     init(_ conn: NWConnection) { self.conn = conn }
@@ -111,8 +113,9 @@ final class HTTPConnection {
 
     /// Sends a frame unless the previous one is still in flight (drop frames instead of building latency).
     func pushFrame(_ jpeg: Data) {
-        guard !sending else { return }
-        sending = true
+        // 80 %: cameras don't tick exactly, and a frame that comes a moment early should still count.
+        guard !sending, Date().timeIntervalSince(lastFrameSent) >= frameInterval * 0.8 else { return }
+        sending = true; lastFrameSent = Date()
         // Each part ends with the next boundary: browsers only paint a part once they see that boundary,
         // and a still desktop may not produce another frame for a long time.
         let part = Data("Content-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8) + jpeg + Data("\r\n--frame\r\n".utf8)

@@ -32,8 +32,9 @@ Install it with **Sideloadly** (sideloadly.io):
 2. On the phone, go to Settings → General → Profiles (or Device Management) → your Apple ID → **Trust**.
 3. Open **PhoneDeck** from the home screen and allow Camera and Microphone.
 
-The CAM and MIC buttons (top right) turn **blue** when they're streaming to the Mac and **orange** when they're
-on but the Mac isn't reachable. FLIP switches between the front and back camera.
+A small dot in the top-right corner shows the state: **blue** streaming, **orange** Mac not reachable, grey off.
+Tap it to show the CAM, MIC, FLIP and SET buttons for five seconds. The CAM and MIC buttons turn **blue** when they're streaming to the Mac and **orange** when they're
+on but the Mac isn't reachable. FLIP switches front/back camera; SET changes the Mac address.
 
 **USB cable:** with the phone plugged into the Mac and no Wi-Fi, PhoneCam reaches the Mac through the cable on its own.
 The SET button shows USB while the cable is in use. Start PhoneDeck with `PHONEDECK_USB_DEBUG=1` to log connection attempts.
@@ -61,6 +62,16 @@ If the mic is silent:
 - `http://localhost:8045/info?k=<code>` has a `mic` entry: the device it plays into, whether audio is arriving,
   and how loud it is coming in and going out.
 - `http://localhost:8045/mic.wav?k=<code>` is the last 10 seconds of the phone's mic exactly as the Mac received it.
+
+### Automatic switching
+
+Once OBS and BlackHole are set up, the Camera and Mic buttons on the Webcam page (or CAM and MIC in PhoneCam) do the rest:
+
+- **Camera on:** PhoneDeck opens OBS with its virtual camera running, if OBS isn't open yet.
+- **Mic on:** BlackHole becomes the Mac's sound input. **Mic off**, or the phone gone for about 8 seconds: the input you had before comes back. An input you choose by hand in between is left alone.
+
+macOS has no system-wide camera setting, so pick **OBS Virtual Camera** once in each app. The WhatsApp Mac app shows black with
+OBS's camera (it asks for a picture format OBS doesn't offer); WhatsApp Web in Chrome works.
 
 Why OBS and BlackHole: a macOS virtual camera or mic has to be a signed system extension. Both are already signed
 and notarized, so no Apple Developer account is needed. For plain FaceTime or Zoom calls with a modern iPhone,

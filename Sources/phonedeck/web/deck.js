@@ -66,12 +66,13 @@
   var api = PD.api = {
     token: null,
     url: function (path, extra) { return path + '?k=' + api.token + (extra ? '&' + extra : ''); },
-    req: function (method, path, body, cb, type) {
+    req: function (method, path, body, cb, type, timeout) {
       var r = new XMLHttpRequest();
       r.open(method, path, true);
       if (body !== null && body !== undefined) r.setRequestHeader('Content-Type', type || 'application/x-www-form-urlencoded');
       r.onload = function () { if (cb) cb(r.status, r.responseText); };
-      r.onerror = function () { if (cb) cb(0, ''); };
+      r.onerror = r.ontimeout = function () { if (cb) cb(0, ''); };
+      if (timeout) r.timeout = timeout;
       r.send(body === undefined ? null : body);
     },
     get: function (path, extra, cb) { api.req('GET', api.url(path, extra), null, cb); },
@@ -88,16 +89,20 @@
   // ---------------------------------------------------------------- devices
   // stageH: logical height the deck is designed at (0 = native pixels). grid: [cols, rows] per density.
   var PROFILES = PD.PROFILES = {
-    classic: { name: 'iPhone 4S', stageH: 320, minW: 480, maxW: 480, header: 42, foot: 4, pad: 12, gap: 8, font: 13, dotsInHeader: true,
-               grid: { comfortable: [4, 3], compact: [5, 3] }, fx: false, tabs: false, dockH: 0, preview: [480, 320] },
-    phone:   { name: 'iPhone 17', stageH: 320, minW: 480, maxW: 760, header: 46, foot: 16, pad: 16, gap: 8, font: 13,
-               grid: { comfortable: [7, 3], compact: [8, 3] }, fx: true, tabs: true, dockH: 0, preview: [640, 320] },
-    tablet:  { name: 'iPad mini', stageH: 0, minW: 900, maxW: 4000, header: 62, foot: 20, pad: 24, gap: 14, font: 16,
-               grid: { comfortable: [6, 4], compact: [8, 4] }, fx: true, tabs: true, dockH: 104, preview: [1133, 744] }
+    classic: { name: 'iPhone 4S', stageH: 320, minW: 480, maxW: 480, header: 42, foot: 4, pad: 12, gap: 8, font: 13, dotsInHeader: true, body: [14, 15], icon: 80,
+               grid: { comfortable: [4, 3], compact: [6, 4] }, fx: false, tabs: false, dockH: 0, preview: [480, 320] },
+    phone:   { name: 'iPhone 17', stageH: 320, minW: 480, maxW: 760, header: 46, foot: 16, pad: 16, gap: 8, font: 13, body: [12, 15], icon: 72,
+               grid: { comfortable: [7, 3], compact: [9, 4] }, fx: true, tabs: true, dockH: 0, preview: [640, 320] },
+    tablet:  { name: 'iPad mini', stageH: 0, minW: 900, maxW: 4000, header: 62, foot: 20, pad: 20, gap: 12, font: 16, body: [16, 17], icon: 84,
+               grid: { comfortable: [8, 5], compact: [10, 6] }, fx: true, tabs: true, dockH: 104, preview: [1133, 744] }
   };
-  PD.SIZES = { s: [2, 1], m: [2, 2], l: [4, 2], w: [4, 1], t: [2, 4] };   // Tall is clamped to the grid's height
-  PD.SIZE_NAMES = { s: 'Small', m: 'Medium', l: 'Large', w: 'Bar', t: 'Tall' };
-  PD.SIZE_ORDER = ['s', 'w', 'm', 't', 'l'];
+  // Grid version 2 (Home Screen density: an icon's gap is about a quarter to a half of the icon). Layouts saved for the
+  // version 1 grids are reflowed once, in reading order (PD.upgradeGrid).
+  var GRID_V = 2, GRID_V1 = { classic: { comfortable: [4, 3], compact: [5, 3] }, phone: { comfortable: [7, 3], compact: [8, 3] }, tablet: { comfortable: [6, 4], compact: [8, 4] } };
+  PD.SIZES = { s: [2, 1], m: [2, 2], l: [4, 2], w: [4, 1], t: [2, 6], f: [99, 99] };   // Tall and Full are clamped to the grid
+  PD.SIZE_NAMES = { s: 'Small', m: 'Medium', l: 'Large', w: 'Bar', t: 'Tall', f: 'Full' };
+  PD.sizeText = function (s) { return s === 'f' ? 'whole page' : PD.SIZES[s].join('×'); };
+  PD.SIZE_ORDER = ['s', 'w', 'm', 't', 'l', 'f'];
 
   // Widget catalog (the Command Center lists these). modern: needs a recent iPhone/iPad (HTTPS camera).
   PD.WIDGETS = {
@@ -117,6 +122,7 @@
     claude:        { label: 'Claude', g: 'claude', tint: '#D97757', sizes: 'wmtl', desc: 'Ask a question, take a note, or open a project in Claude Code.' },
     youtube:       { label: 'YouTube', g: 'youtube', tint: '#FF0033', sizes: 'swml', desc: 'Mirrors the video playing in Chrome or Safari; play, seek, volume and tabs.' },
     claudecode:    { label: 'Claude Code', g: 'terminal', tint: '#D97757', sizes: 'swmtl', desc: 'Your running Claude Code sessions: working, waiting for you, or done.' },
+    webcam:        { label: 'Webcam', g: 'cam', tint: '#30D158', sizes: 'fl', desc: 'Live picture from the phone camera your Mac uses, with camera and mic switches and volume.' },
     camera:        { label: 'Camera & Mic', g: 'camera', tint: '#8E8E93', sizes: 'ml', modern: true, desc: 'Use this phone as the Mac’s webcam and mic.' }
   };
 
@@ -137,6 +143,7 @@
     prev: '<path d="M6 5v14M19 5.5v13L9.5 12z" fill="currentColor"/>',
     next: '<path d="M18 5v14M5 5.5v13L14.5 12z" fill="currentColor"/>',
     volup: '<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 9a4 4 0 0 1 0 6M19 6.5a7.5 7.5 0 0 1 0 11"/>',
+    audioout: '<rect x="5" y="3" width="14" height="18" rx="3"/><circle cx="12" cy="14" r="3.5"/><path d="M12 7h.01"/>',
     voldown: '<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 9a4 4 0 0 1 0 6"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
     sunlow: '<circle cx="12" cy="12" r="4"/><path d="M12 5.5v.5M12 18v.5M5.5 12h.5M18 12h.5"/>',
@@ -197,6 +204,13 @@
     question: '<circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.6a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.6"/><circle cx="12" cy="17" r=".9" fill="currentColor"/>',
     ellipsis: '<circle cx="6" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="18" cy="12" r="1.3" fill="currentColor"/>'
   };
+  // Apple's SF Symbols replace the glyphs above when the Mac can draw them (symbols.js); these stay as the fallback.
+  var SF = root.PD_SYMBOLS || {};
+  for (var sfk in SF) if (sfk.indexOf('d_') !== 0) G[sfk] = SF[sfk];
+  if (SF.desktop) each([['inhdmi1', 'H1'], ['inhdmi2', 'H2'], ['indp', 'DP'], ['inusbc', 'C']], function (m) {
+    G[m[0]] = SF.desktop + '<text x="12" y="12.6" text-anchor="middle" font-size="8.2" font-weight="700" font-family="-apple-system,Helvetica" fill="currentColor" stroke="none">' + m[1] + '</text>';
+  });
+  PD.SF = SF;
   // Page icons the user can pick (Command Center); old emoji icons map onto these.
   PD.PAGE_ICONS = ['house', 'sun', 'briefcase', 'code', 'terminal', 'brush', 'headphones', 'music', 'bubble', 'person', 'film', 'gamepad', 'camera',
     'desktop', 'chart', 'book', 'heart', 'star', 'bolt', 'globe', 'folder', 'calendar', 'moon', 'sparkles'];
@@ -219,6 +233,7 @@
     next:       { label: 'Next', g: 'next' },
     volup:      { label: 'Volume Up', g: 'volup' },
     voldown:    { label: 'Volume Down', g: 'voldown' },
+    audioout:   { label: 'Sound Output', g: 'audioout' },
     briup:      { label: 'Brighter', g: 'sun' },
     bridown:    { label: 'Dimmer', g: 'sunlow' },
     speedtest:  { label: 'Speed Test', g: 'gauge' },
@@ -269,7 +284,8 @@
           page('Work', 'briefcase', [w('calendar', 'm')].concat(work.slice(0, 9), [a('leftright'), a('fill')])),
           page('Music', 'headphones', [w('music', 'l')].concat(music.slice(0, 2), [a('prev'), a('playpause'), a('next'), a('voldown'), a('volup')])),
           page('Social', 'bubble', [w('notifications', 'm')].concat(fun.slice(0, 11))),
-          page('Mac', 'desktop', [w('controls', 'l'), w('mac', 'w')])
+          page('Mac', 'desktop', [w('controls', 'l'), w('mac', 'w')]),
+          page('Webcam', 'cam', [w('webcam', 'f')])
         ] },
         phone: { density: 'compact', labels: true, dock: { on: false, items: [] }, pages: [
           page('Home', 'house', [w('clock', 'm'), w('music', 'l')].concat(picked.slice(0, 4), [claude], picked.slice(4), [w('batteries', 's'), w('internet', 's')])),
@@ -277,14 +293,16 @@
           page('Music', 'headphones', [w('music', 'l'), w('controls', 'm')].concat(music.slice(0, 2), [a('prev'), a('playpause'), a('next'), a('voldown'), a('volup'), a('briup'), a('bridown')])),
           page('Social', 'bubble', [w('notifications', 'm')].concat(fun.slice(0, 18))),
           page('Camera', 'camera', [w('camera', 'l'), a('cam'), a('mic'), a('micmute'), a('screenshot'), claude, a('dark'), a('focus'), a('awake')]),
-          page('Mac', 'desktop', [w('controls', 'l'), w('mac', 'm'), w('batteries', 's'), w('internet', 's'), a('sleep'), a('speedtest'), a('dark'), a('awake')])
+          page('Mac', 'desktop', [w('controls', 'l'), w('mac', 'm'), w('batteries', 's'), w('internet', 's'), a('sleep'), a('speedtest'), a('dark'), a('awake')]),
+          page('Webcam', 'cam', [w('webcam', 'f')])
         ] },
         tablet: { density: 'compact', labels: true, dock: { on: true, items: picked.concat([claude, a('cam'), a('mic')]) }, pages: [
           page('Home', 'house', [w('clock', 'l'), w('music', 'l'), w('calendar', 'm'), w('mac', 'm'), w('controls', 'm'), w('internet', 's'), w('batteries', 's')]),
           page('Work', 'briefcase', [w('calendar', 'l'), w('notifications', 'l'), w('timer', 'm')].concat(work.slice(0, 12), [a('leftright'), a('fill')])),
           page('Music', 'headphones', [w('music', 'l'), w('controls', 'l')].concat(music.slice(0, 4), [a('prev'), a('playpause'), a('next'), a('voldown'), a('volup'), a('briup'), a('bridown'), a('dark')])),
           page('Social', 'bubble', [w('notifications', 'l'), w('weather', 'm'), w('clock', 'm')].concat(fun.slice(0, 16))),
-          page('Mac', 'desktop', [w('mac', 'l'), w('controls', 'l'), w('bluetooth', 'l'), w('internet', 'm'), w('batteries', 'm')])
+          page('Mac', 'desktop', [w('mac', 'l'), w('controls', 'l'), w('bluetooth', 'l'), w('internet', 'm'), w('batteries', 'm')]),
+          page('Webcam', 'cam', [w('webcam', 'f')])
         ] }
       }
     };
@@ -319,6 +337,23 @@
     out.free = [];
     for (r = 0; r < rows; r++) for (c = 0; c < cols; c++) if (!occ[r][c]) out.free.push([r, c]);
     return out;
+  };
+  PD.upgradeGrid = function (layout) {
+    for (var kind in layout.devices) {
+      var dev = layout.devices[kind], was = GRID_V1[kind], now = PROFILES[kind] && PROFILES[kind].grid;
+      if (!was || dev.gridV === GRID_V) continue;
+      dev.gridV = GRID_V;
+      var o = was[dev.density] || was.compact, n = now[dev.density] || now.compact;
+      if (o[0] === n[0] && o[1] === n[1]) continue;
+      each(dev.pages, function (pg) {
+        var order = PD.pack(pg.items, o[0], o[1]).slice().sort(function (a, b) {
+          return (a.overflow ? 1 : 0) - (b.overflow ? 1 : 0) || (a.overflow ? a.i - b.i : a.r - b.r || a.c - b.c);
+        });
+        pg.items = order.map(function (pl) { delete pl.item.pos; return pl.item; });
+        PD.pinAll(pg.items, n[0], n[1]);
+      });
+    }
+    return layout;
   };
   // Freeze every item where it currently sits, so moving one never reshuffles the others.
   PD.pinAll = function (items, cols, rows) {
@@ -404,9 +439,10 @@
       case 'fill': tile('fill', 'Window filled'); break;
       case 'playpause': case 'next': case 'prev': media(name === 'prev' ? 'previous' : name); break;
       case 'volup': case 'voldown':
-        if (c.volume === undefined) { deckToast('This audio output has no volume control'); break; }
+        if (c.volume === undefined) { deckToast('Start Spotify or Music to change the volume here'); break; }
         c.volume = Math.max(0, Math.min(1, c.volume + (name === 'volup' ? .0625 : -.0625))); control('volume', c.volume);
         deckToast('Volume ' + Math.round(c.volume * 100) + '%'); break;
+      case 'audioout': control('output', undefined, function (j) { deckToast(j.ok ? 'Sound: ' + j.name : 'No other sound output'); }); break;
       case 'briup': case 'bridown':
         var b = c.brightness === undefined ? .5 : c.brightness;
         c.brightness = Math.max(0, Math.min(1, b + (name === 'briup' ? .0625 : -.0625))); control('brightness', c.brightness);
@@ -416,7 +452,10 @@
       case 'screenshot': control('screenshot'); deckToast('Drag to capture on the Mac'); break;
       case 'inhdmi1': case 'inhdmi2': case 'indp': case 'inusbc':
         api.post('/control', { cmd: 'input', input: name.slice(2) }, function (st, t) {
-          deckToast(/true/.test(t) ? PD.ACTIONS[name].label : 'No external monitor answered');
+          // The monitor stops listening to the Mac once it shows another input, so the Mac can't switch it back:
+          // with Auto Scan on, it returns by itself when the other device turns off.
+          if (name === 'inusbc') deckToast('Turn the other device off: the monitor comes back to the Mac by itself');
+          else deckToast(/true/.test(t) ? PD.ACTIONS[name].label : 'No external monitor answered');
         }); break;
       case 'cam': PD.media.toggleCam(); break;
       case 'mic': PD.media.toggleMic(); break;
@@ -520,7 +559,7 @@
     } };
 
   // ---------------------------------------------------------------- widgets
-  // build(el, size, ctx) fills the tile and returns { update(data), tick() }. ctx: { w, h, fs, edit, deck }.
+  // build(el, size, ctx) fills the tile and returns { update(data), tick() }. ctx: { w, h, fs, edit, deck, item }.
   var BICON = {
     phone: '<rect x="7" y="2" width="10" height="20" rx="2.5"/>', laptop: '<rect x="4" y="5" width="16" height="10" rx="1.5"/><path d="M2 19h20"/>',
     keyboard: '<rect x="2" y="6" width="20" height="12" rx="2.5"/><path d="M7 14h10"/>', mouse: '<rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 6v3"/>',
@@ -529,6 +568,7 @@
     gamepad: '<path d="M6.5 8h11a4.5 4.5 0 0 1 4.3 5.8l-.9 3a2 2 0 0 1-3.4.7L15 15H9l-2.5 2.5a2 2 0 0 1-3.4-.7l-.9-3A4.5 4.5 0 0 1 6.5 8z"/>',
     watch: '<rect x="6" y="6" width="12" height="12" rx="3.5"/><path d="M9 6l.5-3h5l.5 3M9 18l.5 3h5l.5-3"/>'
   };
+  for (var bk in BICON) if (SF['d_' + bk]) BICON[bk] = SF['d_' + bk];
   function batteryList(d) {
     var chips = [];
     each(d.batteries || [], function (b) {
@@ -625,11 +665,12 @@
     var ctl = '<div class="row btns">' + btn('prev', 'prev') + btn('play', 'play') + btn('next', 'next') + '</div>';
     e.innerHTML = '<div class="mbg"></div><div class="min ' + (s === 'l' ? 'row' : 'col') + '">' + (
       s === 's' ? '<div class="row grow"><div class="art">' + NOTE + '</div><div class="meta grow"><div class="ti ell"></div><div class="ar ell"></div></div>' + btn('play', 'play') + '</div>'
-      : s === 'w' ? '<div class="row grow"><div class="art">' + NOTE + '</div><div class="meta grow"><div class="ti ell"></div><div class="ar ell"></div><div class="prog"><i></i></div></div><div style="width:.8em"></div>' + btn('prev', 'prev') + btn('play', 'play') + btn('next', 'next') + '</div>'
+      : s === 'w' ? '<div class="row grow"><div class="art">' + NOTE + '</div><div class="meta grow"><div class="ti ell"></div><div class="ar ell"></div><div class="prog"><i></i></div></div>' + btn('prev', 'prev') + btn('play', 'play') + btn('next', 'next') + '</div>'
       : s === 'm' ? '<div class="row"><div class="art">' + NOTE + '</div><div class="meta grow"><div class="ti ell"></div><div class="ar ell"></div></div></div><div class="grow"></div><div class="prog"><i></i></div><div class="grow"></div>' + ctl
-      : '<div class="art">' + NOTE + '</div><div class="col grow" style="height:100%"><div class="meta"><div class="ti ell"></div><div class="ar ell"></div></div><div class="grow"></div><div class="prog"><i></i></div><div class="row muted num" style="font-size:.7em;margin-top:.3em"><span class="pos grow">0:00</span><span class="dur">0:00</span></div><div class="grow"></div>' + ctl + '</div>'
+      // Title and artist read as one group; the timeline is a second group and the buttons a third, each a clear step apart.
+      : '<div class="art">' + NOTE + '</div><div class="col grow player"><div class="meta"><div class="ti ell"></div><div class="ar ell"></div></div><div class="prog"><i></i></div><div class="row muted num times"><span class="pos grow">0:00</span><span class="dur">0:00</span></div>' + ctl + '</div>'
     ) + '</div>';
-    if (s === 'l') { var art = q(e, '.art'), side = Math.round(ctx.h - 2 * ctx.fs); px(art, { width: side, height: side, lineHeight: side }); art.style.fontSize = '2.4em'; }
+    if (s === 'l' || s === 'w') { var art = q(e, '.art'), side = Math.floor(ctx.h - 2 * ctx.pad); px(art, { marginRight: s === 'l' ? Math.max(16, ctx.pad) : 12, width: side, height: side, lineHeight: side }); art.style.fontSize = '2.4em'; }
     var track = { playing: false, position: 0, duration: 0, at: 0 }, artKey = null;
     function setPlay(on) { each(e.querySelectorAll('.mb.play'), function (b) { b.innerHTML = icon(G[on ? 'pause' : 'play']); }); }
     function tick() {
@@ -718,7 +759,7 @@
     var sv = function (cls, cmd, g) { return '<div class="sld ' + cls + '" data-s="' + cmd + '"><i></i>' + icon(G[g]) + '</div>'; };
     if (s === 's') e.innerHTML = '<div class="row grow" style="-webkit-justify-content:space-around;justify-content:space-around">' + tg + '</div>';
     else if (s === 'w') e.innerHTML = '<div class="row grow">' + tg.replace(/class="ctl/g, 'style="margin-right:.5em" class="ctl') + sv('h', 'volume', 'volup').replace('class="sld h"', 'class="sld h grow"') + '</div>';
-    else if (s === 'm') e.innerHTML = sv('h', 'volume', 'volup') + sv('h', 'brightness', 'sun') + '<div class="row grow" style="-webkit-justify-content:space-between;justify-content:space-between">' + tg + '</div>';
+    else if (s === 'm') e.innerHTML = sv('h', 'volume', 'volup') + sv('h', 'brightness', 'sun') + '<div class="row" style="-webkit-justify-content:space-between;justify-content:space-between">' + tg + '</div>';
     else {
       e.innerHTML = '<div class="row grow"><div class="tgs row grow" style="height:100%;margin-right:.8em">' + tg + '</div>' +
         sv('v', 'volume', 'volup') + '<div style="width:.6em"></div>' + sv('v', 'brightness', 'sun') + '</div>';
@@ -871,6 +912,63 @@
     return { update: upd };
   };
 
+  // What the Mac's apps see from the phone camera, plus its switches (they act on the Mac: see PhoneMediaServer).
+  // The stream runs only while this page is in front, so it costs nothing on the others.
+  var BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+  W.webcam = function (e, s, ctx) {
+    var sw = function (k, g, name) { return '<div class="wsw press" data-k="' + k + '"><span class="ctl">' + icon(G[g]) + '</span><span class="wl"><b class="ell">' + name + '</b><span class="ws ell"></span></span></div>'; };
+    var sl = function (k, g, name) { return '<div class="wv"><div class="wt ell">' + name + '</div><div class="sld h" data-s="' + k + '" title="' + name + '"><i></i>' + icon(G[g]) + '</div></div>'; };
+    e.innerHTML = '<div class="pic"><img alt="" src="' + BLANK + '"><div class="msg"></div><span class="live">LIVE</span></div>' +
+      '<div class="side"><div class="sws">' + sw('camera', 'cam', 'Camera') + sw('mic', 'mic', 'Mic') + '</div>' +
+      sl('volume', 'volup', 'Speaker') + sl('webcammiclevel', 'mic', 'Mic volume') + '</div>';
+    // item.turn: 180 for a phone mounted the other way up. Only this preview turns; OBS has its own rotation.
+    if (ctx.item && ctx.item.turn === 180) q(e, '.pic').className += ' turned';
+    var img = q(e, 'img'), off = q(e, '.msg'), badge = q(e, '.live'), on = false, beat = 0, watch = null, run = null;
+    var deck = ctx.deck, page = deck ? deck.renderPage : 0, sliders = {};
+    each(e.querySelectorAll('.sld'), function (x) { sliders[x.getAttribute('data-s')] = { el: x, st: slider(x, x.getAttribute('data-s'), false, ctx) }; });
+    function stop() { if (on) { on = false; img.src = BLANK; clearInterval(watch); } }
+    function start() {
+      stop(); on = true; beat = Date.now();
+      img.src = api.url('/camera.mjpg', (PD.modern ? '' : 'fps=8&') + 't=' + beat);   // the 4S also films: half the frames is plenty
+      watch = setInterval(function () { if (!document.body.contains(img)) stop(); }, 2000);   // the deck was redrawn
+    }
+    img.onerror = function () { if (on) { on = false; clearInterval(watch); } };   // the next tick tries again
+    function st() { return PD.data.webcam || {}; }
+    function keep() { stream(); badge.style.display = on && img.naturalWidth > 1 ? 'block' : 'none'; }   // LIVE only once a frame is drawn
+    function stream() {
+      var w = st(), front = !ctx.edit && deck.page === page && !document.hidden;
+      if (!front || !w.camera || !w.cameraLive) { stop(); return; }
+      // Reconnect after PhoneDeck restarted, or after this device slept (timers stop and the connection dies).
+      if (!on || run !== w.run || Date.now() - beat > 5000) { run = w.run; start(); }
+      beat = Date.now();
+    }
+    function upd() {
+      var w = st(), c = PD.data.controls || {}, pic = w.camera && w.cameraLive;
+      off.innerHTML = icon(G.cam) + '<div>' + (ctx.edit ? 'Live picture' : w.camera === false ? 'Camera off' : 'Waiting for the phone’s camera') + '</div>';
+      off.style.display = pic && !ctx.edit ? 'none' : ''; img.style.display = pic && !ctx.edit ? '' : 'none';
+      each(e.querySelectorAll('.wsw'), function (b) {
+        var k = b.getAttribute('data-k'), v = w[k] !== false;
+        b.className = 'wsw press' + (v ? ' on' : ''); q(b, '.ctl').className = 'ctl' + (v ? ' on' : '');
+        q(b, '.ws').textContent = !v ? 'Off' : ctx.edit || w[k + 'Live'] ? 'On' : 'No signal';
+      });
+      var vals = { volume: c.volume, webcammiclevel: w.micLevel };
+      for (var k in vals) {
+        var x = sliders[k], known = vals[k] !== undefined;
+        x.el.className = 'sld h' + (known || ctx.edit ? '' : ' off');
+        if (!x.st.dragging && known) x.st.set(vals[k]);
+      }
+      if (!ctx.edit) q(e, '.wt').textContent = c.volume === undefined ? 'Speaker: start Spotify or Music' : 'Speaker';
+      keep();
+    }
+    if (!ctx.edit) each(e.querySelectorAll('.wsw'), function (b) {
+      tap(b, function () {
+        var k = b.getAttribute('data-k'), w = PD.data.webcam || (PD.data.webcam = {}), v = w[k] === false;
+        w[k] = v; control(k === 'camera' ? 'webcam' : 'webcammic', v ? 1 : 0); upd();
+      });
+    });
+    return { update: upd, tick: keep };
+  };
+
   W.bluetooth = function (e, s, ctx) {
     e.innerHTML = '<h3>Bluetooth</h3><div class="list grow"><div class="empty">Loading…</div></div>';
     var list = q(e, '.list'), n = rows(ctx, 1.9, 2.2), last = 0;
@@ -890,8 +988,8 @@
   // YouTube in Chrome/Safari on the Mac: live frame (or thumbnail), title, progress, controls, volume and tab switching.
   W.youtube = function (e, s, ctx) {
     var b = function (cls, g, extra) { return '<div class="mb press ' + cls + '" data-c="' + cls + '">' + icon(G[g]) + (extra || '') + '</div>'; };
-    var back = '<div class="mb press back" data-c="back"><svg' + SVG_ATTR + '><path d="M11 7l-5 5 5 5M18 7l-5 5 5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>';
-    var fwd = '<div class="mb press forward" data-c="forward"><svg' + SVG_ATTR + '><path d="M6 7l5 5-5 5M13 7l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>';
+    var back = '<div class="mb press back" data-c="back">' + icon(G.back10 || '<path d="M11 7l-5 5 5 5M18 7l-5 5 5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>') + '</div>';
+    var fwd = '<div class="mb press forward" data-c="forward">' + icon(G.fwd10 || '<path d="M6 7l5 5-5 5M13 7l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>') + '</div>';
     var ctlRow = '<div class="row btns">' + back + b('playpause play', 'play') + fwd + (s === 'l' || s === 'm' ? b('next', 'next') : '') + '</div>';
     var meta = '<div class="meta grow"><div class="ti ell">YouTube</div><div class="ar ell"></div></div>';
     var shot = '<div class="shot"><img alt=""><span class="yt-ph">' + icon(G.youtube) + '</span></div>';
@@ -903,7 +1001,8 @@
         '<div class="grow"></div>' + ctlRow + '<div class="sld h yv"><i></i>' + icon(G.volup) + '</div><div class="yt-tabs"></div></div></div>';
     var st = {}, last = 0, at = 0, vol = null;
     if (s === 'l') {
-      var sh = q(e, '.shot'); sh.style.height = '100%'; sh.style.width = Math.round((ctx.h - 2 * 16) * 16 / 9) + 'px';
+      var sh = q(e, '.shot'); var sw = Math.round(Math.min((ctx.h - 2 * ctx.pad) * 16 / 9, (ctx.w - 2 * ctx.pad) * .52));
+      px(sh, { width: sw, height: Math.round(sw * 9 / 16) }); sh.style.alignSelf = sh.style.webkitAlignSelf = 'center';
       vol = slider(q(e, '.yv'), function (v) { api.post('/youtube', { cmd: 'volume', value: v.toFixed(2) }); }, false, ctx);
     }
     function cmd(c) {
@@ -1241,8 +1340,8 @@
     var dockH = dev.dock && dev.dock.on ? p.dockH : 0;
     var top = p.header, bottom = H - p.foot - dockH;
     var cw = (W - 2 * p.pad - (cols - 1) * p.gap) / cols, ch = (bottom - top - (rows - 1) * p.gap) / rows;
-    // 1em = Body for this page; tablet capped at iOS's 17 pt Body.
-    var fs = Math.max(12, Math.min(this.kind === 'tablet' ? 17 : 15, Math.round(Math.min(cw * 1.05, ch) / 6.1)));
+    // 1em = Body for this page, kept inside the device's range (iOS Body is 17 pt, 14 pt at its smallest setting).
+    var fs = Math.max(p.body[0], Math.min(p.body[1], Math.round(Math.min(cw * 1.05, ch) / 6.1)));
     // Concentric corners: tiles take 13 % of a 2×2 widget's short side, like iOS home-screen widgets.
     var r = Math.round(Math.min(2 * cw + p.gap, 2 * ch + p.gap) * .13);
     return { cols: cols, rows: rows, cw: cw, ch: ch, top: top, areaH: bottom - top, dockH: dockH, fs: fs, pad: p.pad, gap: p.gap, r: r };
@@ -1297,7 +1396,7 @@
     this.pages = [];
     this.overflow = [];
     each(dev.pages, function (pg, i) {
-      var pe = el('div', 'page'); px(pe, { left: i * self.W, width: self.W, top: bleed, height: g.areaH }); pe.style.fontSize = g.fs + 'px';
+      var pe = el('div', 'page'); if (g.ch < 72) pe.setAttribute('data-tight', ''); px(pe, { left: i * self.W, width: self.W, top: bleed, height: g.areaH }); pe.style.fontSize = g.fs + 'px';
       pe.style.setProperty('--r', g.r + 'px');
       track.appendChild(pe);
       var placed = PD.pack(pg.items, g.cols, g.rows), live = [];
@@ -1343,6 +1442,7 @@
     tap(this.bannerEl, function () { var b = self.bannerItem; if (b && b.path) launch(b.path, b.app); self.hideBanner(); });
     this.toastEl = el('div', 'toast'); px(this.toastEl, { top: p.header + 4 }); r.appendChild(this.toastEl);
     var rot = el('div', 'rotate', '↻<br>Turn to landscape'); r.appendChild(rot); this.rotateEl = rot;
+    if (this.sleepEl) { r.appendChild(this.sleepEl); this.drawSleep(); }   // redrawn while the Mac sleeps
 
     this.place(false);
     if (!this.opts.edit) this.swipe();
@@ -1361,12 +1461,12 @@
       px(node, box);
       var inner = el('div', 'tin w-' + it.w + ' s-' + it.s);   // clips content; the tile keeps its shadow
       node.appendChild(inner);
-      // iOS insets widgets by ~10 % of their short side; inner corners stay concentric (r − pad).
-      var pad = Math.max(9, Math.min(20, Math.round(Math.min(box.width, box.height) * .1)));
+      // Apple's widget margins: 16 pt, or 11 pt where space is tight. Inner corners stay concentric (r − pad).
+      var pad = Math.max(11, Math.min(16, Math.round(Math.min(box.width, box.height) * .1)));
       node.style.setProperty('--pad', pad + 'px');
       node.style.setProperty('--r-in', Math.max(5, g.r - pad) + 'px');
       var inst;
-      try { inst = build(inner, it.s, { w: box.width, h: box.height, fs: g.fs, edit: edit, deck: this, key: this.kind + ':' + (zone === 'dock' ? 'dock' : this.renderPage) + ':' + index }); }
+      try { inst = build(inner, it.s, { w: box.width, h: box.height, pad: pad, fs: g.fs, edit: edit, deck: this, item: it, key: this.kind + ':' + (zone === 'dock' ? 'dock' : this.renderPage) + ':' + index }); }
       catch (err) {
         inner.innerHTML = '<div class="empty">' + esc(def.label) + ' couldn’t load</div>'; inst = { update: function () {} };
         if (root.onerror) root.onerror('widget ' + it.w + ': ' + (err && err.message), 'deck.js', 0, 0);
@@ -1378,7 +1478,7 @@
     } else {
       var labelH = this.device().labels === false || inDock ? 0 : 17;
       // cap = the visible squircle (macOS icon margins are cropped away), sized like iOS home-screen icons
-      var size = inDock ? box.width : Math.round(Math.min(Math.min(box.width * .78, box.height - labelH - 2) * .86, this.kind === 'tablet' ? 72 : 999));
+      var size = inDock ? box.width : Math.round(Math.min((box.width + g.gap) * .8, (box.height + g.gap - labelH) * .85, box.height - labelH, this.p.icon));
       var capTop = inDock ? 0 : Math.max(0, (box.height - size - labelH) / 2);
       node = el('div', 'key');
       if (!inDock) px(node, { left: box.left, top: box.top, width: box.width, height: box.height });
@@ -1565,7 +1665,7 @@
     node.addEventListener('touchend', function (e) { e.stopPropagation(); e.preventDefault(); fn(); });
     node.addEventListener('click', function (e) { e.stopPropagation(); fn(); });
   }
-  var G_RESIZE = '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>';
+  var G_RESIZE = G.resize || '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>';
 
   Deck.prototype.arrange = function (on) {
     on = !!on;
@@ -1645,7 +1745,7 @@
       var def = PD.WIDGETS[it.w];
       each(PD.SIZE_ORDER, function (sz) {
         if (def.sizes.indexOf(sz) < 0) return;
-        opt(PD.SIZE_NAMES[sz] + ' · ' + PD.SIZES[sz].join('×'), it.s === sz ? '<path d="M5 12.5l4.5 4.5L19 7.5"/>' : '', function () {
+        opt(PD.SIZE_NAMES[sz] + ' · ' + PD.sizeText(sz), it.s === sz ? '<path d="M5 12.5l4.5 4.5L19 7.5"/>' : '', function () {
           var g = self.geo, items = self.listFor('page');
           it.s = sz; PD.pinAll(items, g.cols, g.rows);
           if (it.pos) PD.moveItem(items, idx, it.pos[0], it.pos[1], g.cols, g.rows);
@@ -1723,6 +1823,8 @@
   // anything within 5 minutes continues it.
   PD.talkAt = 0;
   Deck.prototype.talk = function (mode) {
+    // The 4S has no speech recognition of its own: the Mac listens through its microphone instead.
+    if (this.kind === 'classic' && mode !== 'note' && PD.data.voice && PD.data.voice.on) { api.post('/voice', { cmd: 'listen' }, PD.refresh); return; }
     var self = this, R = root.SpeechRecognition || root.webkitSpeechRecognition, listen = !!(R && root.isSecureContext);
     this.closeTalk();
     var note = mode === 'note', cont = !note && mode !== 'ask' && Date.now() - PD.talkAt < 5 * 60000;
@@ -1793,7 +1895,7 @@
   Deck.prototype.waPane = function (box, chat, sheet) {
     var self = this, info = {}, R = root.SpeechRecognition || root.webkitSpeechRecognition, canTalk = !!(R && root.isSecureContext);
     clearInterval(box.timer);
-    box.innerHTML = '<div class="row wa-top">' + (sheet ? '<span class="wa-x press">' + icon('<path d="M15 5l-7 7 7 7"/>') + '</span>' : '') +
+    box.innerHTML = '<div class="row wa-top">' + (sheet ? '<span class="wa-x press">' + icon(G.chevleft || '<path d="M15 5l-7 7 7 7"/>') + '</span>' : '') +
       '<span class="wa-who grow ell">…</span></div><div class="wa-msgs"></div><div class="wa-quick"></div>' +
       '<div class="row wa-comp"><input class="wa-in" placeholder="Message" autocorrect="on">' + (canTalk ? '<span class="wa-mic press">' + icon(G.mic) + '</span>' : '') + '<span class="wa-send press">' + icon(G.send) + '</span></div><div class="wa-note"></div>';
     var msgs = q(box, '.wa-msgs'), input = q(box, '.wa-in'), key = '';
@@ -2015,6 +2117,80 @@
     clearTimeout(this.tT); this.tT = setTimeout(function () { t.style.display = 'none'; }, 1800);
   };
 
+  // ---------------------------------------------------------------- sleep
+  // While the Mac's screen sleeps, or the Mac stops answering, the deck shows a sleeping face. A tap wakes the Mac: the
+  // request is repeated for a while, because a Mac that is fully asleep only listens for a few seconds now and then.
+  var FACE = '<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg"><circle class="hd" cx="60" cy="60" r="52"/>' +
+    '<g class="ck"><ellipse cx="30" cy="71" rx="7" ry="4.5"/><ellipse cx="90" cy="71" rx="7" ry="4.5"/></g>' +
+    '<g class="ln shut"><path d="M32 57q8 8 16 0M72 57q8 8 16 0"/><ellipse cx="60" cy="79" rx="4.5" ry="5"/></g>' +
+    '<g class="ln open"><path d="M40 52v7M80 52v7M47 74q13 12 26 0"/></g></svg>';
+  var LOST = 4, TRY_FOR = 90000;   // unanswered polls before the Mac counts as asleep; how long a tap keeps trying
+
+  Deck.prototype.sleep = function (d, status) {
+    this.missed = status === 200 ? 0 : (this.missed || 0) + 1;
+    var away = this.missed >= LOST;
+    if (d.asleep || away) { this.away = away; this.showSleep(); }
+    else if (status === 200 && this.sleepEl) this.wokeUp();
+  };
+  Deck.prototype.showSleep = function () {
+    var self = this;
+    if (!this.sleepEl) {
+      this.sleepEl = el('div', 'zzz', '<div class="face">' + FACE + '<i>z</i><i>z</i><i>z</i></div><div class="say"></div>');
+      // The deck behind must not swipe or open menus.
+      each(['touchstart', 'touchmove', 'touchend', 'mousedown'], function (t) { self.sleepEl.addEventListener(t, function (e) { e.stopPropagation(); }); });
+      tap(this.sleepEl, function () { self.wake(); });
+      this.waking = this.failed = false;
+      this.root.appendChild(this.sleepEl);
+    }
+    this.drawSleep();
+  };
+  Deck.prototype.drawSleep = function () {
+    var e = this.sleepEl, f = q(e, '.face'), n = Math.min(this.W, this.H) * .5;
+    px(f, { width: n, height: n }); f.style.fontSize = Math.round(n * .15) + 'px';
+    e.className = 'zzz' + (this.waking ? ' awake' : '');
+    q(e, '.say').textContent = this.waking ? (this.away ? 'Calling your Mac…' : 'Waking up…') :
+      this.failed ? (this.away ? 'Your Mac isn’t answering. Press a key on its keyboard, or tap to try again.' : 'The screen is still off. Tap to try again.') : 'Tap to wake';
+  };
+  Deck.prototype.wake = function () {
+    if (this.waking) return;
+    var self = this, until = Date.now() + TRY_FOR, busy = false;
+    this.waking = true; this.failed = false; this.drawSleep();
+    function ask() {
+      if (Date.now() > until) { self.stopWaking(); self.failed = true; self.drawSleep(); return; }
+      PD.refresh();
+      if (busy) return;
+      busy = true;
+      api.req('POST', api.url('/control'), 'cmd=wake', function () { busy = false; }, null, 4000);
+    }
+    this.wakeTimer = setInterval(ask, 1500); ask();
+  };
+  Deck.prototype.stopWaking = function () { clearInterval(this.wakeTimer); this.waking = false; };
+  Deck.prototype.wokeUp = function () {
+    var e = this.sleepEl;
+    this.stopWaking(); this.sleepEl = null;
+    e.className = 'zzz awake bye';
+    setTimeout(function () { if (e.parentNode) e.parentNode.removeChild(e); }, 700);
+  };
+
+  // ---------------------------------------------------------------- "Hey Claude": what is being said. A tap stops it.
+  Deck.prototype.voice = function (v) {
+    var self = this, e = this.heyEl, on = v && v.on && v.state !== 'idle';
+    if (!on) {
+      if (e) { if (e.parentNode) e.parentNode.removeChild(e); this.heyEl = null; clearInterval(this.heyTimer); }
+      return;
+    }
+    if (!e) {
+      e = this.heyEl = el('div', '', '<span class="orb">' + icon(G.claude) + '</span><div class="txt"><b></b><span></span></div>');
+      each(['touchstart', 'touchmove', 'touchend', 'mousedown'], function (t) { e.addEventListener(t, function (x) { x.stopPropagation(); }); });
+      tap(e, function () { api.post('/voice', { cmd: 'stop' }, PD.refresh); });
+      this.heyTimer = setInterval(PD.refresh, 700);
+    }
+    if (e.parentNode !== this.root) this.root.appendChild(e);
+    e.className = 'hey ' + v.state;
+    q(e, 'b').textContent = { listening: 'Listening…', thinking: 'Thinking…', speaking: 'Claude', asking: 'Yes or no?' }[v.state] || 'Claude';
+    q(e, '.txt span').textContent = v.state === 'speaking' || v.state === 'asking' ? v.answer : v.heard || 'Say something, in English or Spanish';
+  };
+
   // ---------------------------------------------------------------- edit mode (Command Center)
   Deck.prototype.bindEdit = function () {
     var self = this, r = this.root;
@@ -2037,22 +2213,25 @@
     on: function (l) { PD.live.listeners.push(l); }
   };
   PD.refresh = function () {
+    if (PD.live.asking) return;   // a sleeping Mac answers nothing: don't pile up requests
+    PD.live.asking = true;
     var L = PD.live, extra = 'full=1' + (L.dev ? '&dev=' + L.dev + '&page=' + L.page + '&w=' + (root.innerWidth || 0) + '&h=' + (root.innerHeight || 0) : '');
-    api.get('/stats', extra, function (s, text) {
+    api.req('GET', api.url('/stats', extra), null, function (s, text) {
+      L.asking = false;
       var d = {};
       if (s === 200) { try { d = JSON.parse(text); } catch (e) {} }
       PD.data = d;
       if (s === 200 && L.layoutVersion !== null && d.layout !== L.layoutVersion) each(L.listeners, function (l) { if (l.layoutChanged) l.layoutChanged(d.layout); });
       if (s === 200) L.layoutVersion = d.layout;
       each(L.listeners, function (l) { if (l.data) l.data(d, s); });
-    });
+    }, null, 6000);
   };
   PD.loadProjects = function (cb) { api.json('/projects', '', function (j) { PD.projects = j || []; if (cb) cb(); }); };
   PD.loadLauncher = function (cb) {
     api.json('/launcher', '', function (j) { if (j) PD.launcher = { selected: j.selected || [], all: j.all || [] }; if (cb) cb(!!j); });
   };
   PD.loadLayout = function (cb) {
-    api.json('/layout', '', function (j, s) { cb(j && j.devices ? PD.normalize(j) : PD.defaultLayout(PD.launcher), s); });
+    api.json('/layout', '', function (j, s) { cb(PD.upgradeGrid(j && j.devices ? PD.normalize(j) : PD.defaultLayout(PD.launcher)), s); });
   };
   // Fill in anything an older or hand-edited layout is missing.
   PD.normalize = function (L) {
@@ -2154,7 +2333,7 @@
           fit();
           PD.live.page = deck.page;
           PD.live.on({
-            data: function (d) { deck.update(d); },
+            data: function (d, s) { deck.update(d); deck.sleep(d, s); deck.voice(d.voice); },
             tick: function () { deck.tick(); },
             layoutChanged: function () { if (deck.arranging || deck.dragging) deck.pendingReload = true; else reload(); }
           });

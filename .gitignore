@@ -5,3 +5,5 @@
 PhoneDeck.app/
 PhoneCam/build/
 PhoneCam/.sdk/
+*.ipa
+.venv/

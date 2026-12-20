@@ -30,13 +30,13 @@ final class Music {
         ("com.spotify.client", """
         tell application "Spotify"
           set t to current track
-          return "Spotify" & tab & (player state as text) & tab & (name of t) & tab & (artist of t) & tab & (album of t) & tab & ((duration of t) / 1000) & tab & player position & tab & (artwork url of t) & tab & (id of t)
+          return "Spotify" & tab & (player state as text) & tab & (name of t) & tab & (artist of t) & tab & (album of t) & tab & ((duration of t) / 1000) & tab & player position & tab & (artwork url of t) & tab & (id of t) & tab & sound volume
         end tell
         """),
         ("com.apple.Music", """
         tell application "Music"
           set t to current track
-          return "Music" & tab & (player state as text) & tab & (name of t) & tab & (artist of t) & tab & (album of t) & tab & (duration of t) & tab & player position & tab & "" & tab & (persistent ID of t)
+          return "Music" & tab & (player state as text) & tab & (name of t) & tab & (artist of t) & tab & (album of t) & tab & (duration of t) & tab & player position & tab & "" & tab & (persistent ID of t) & tab & sound volume
         end tell
         """),
     ]
@@ -53,6 +53,7 @@ final class Music {
         let id = f[8]
         var info: [String: Any] = ["app": f[0], "playing": f[1] == "playing", "title": f[2], "artist": f[3], "album": f[4],
                                    "duration": num(f[5]), "position": num(f[6]), "id": id]
+        if f.count > 9 { info["volume"] = num(f[9]) / 100 }
         let newTrack = id != artID
         if newTrack { artID = id; set { art = nil } }
         set { info["hasArt"] = art != nil; current = info }
@@ -99,6 +100,27 @@ final class Music {
             _ = Music.osascript("tell application \"\(app)\" to \(verb)")
             Thread.sleep(forTimeInterval: 0.25)   // let the player switch tracks before re-reading
             self.refresh()
+        }
+    }
+
+    private var pendingVolume: Double?   // guarded by lock
+
+    /// Sets the player's own volume (0–1). Dragging sends many values: only the newest waiting one is applied.
+    func setVolume(_ value: Double) {
+        let v = max(0, min(1, value))
+        lock.lock()
+        let idle = pendingVolume == nil
+        pendingVolume = v
+        if !current.isEmpty { current["volume"] = v }
+        lock.unlock()
+        guard idle else { return }
+        queue.async {
+            self.lock.lock()
+            let newest = self.pendingVolume; self.pendingVolume = nil
+            let app = self.current["app"] as? String
+            self.lock.unlock()
+            guard let newest, let app else { return }
+            _ = Music.osascript("tell application \"\(app)\" to set sound volume to \(Int((newest * 100).rounded()))")
         }
     }
 

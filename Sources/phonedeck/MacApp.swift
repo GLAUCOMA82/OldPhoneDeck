@@ -107,6 +107,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
         add(menu, "Command Center…", #selector(openCommandCenter), key: ",")
         menu.addItem(.separator())
         add(menu, "Keep Mac Awake", #selector(toggleAwake)).state = MacControls.keepAwake ? .on : .off
+        if heyClaude.available {
+            add(menu, "Listen for “Hey Claude”", #selector(toggleHeyClaude)).state = HeyClaude.enabled ? .on : .off
+            add(menu, "Claude Speaks Through External Speakers", #selector(toggleVoiceSpeakers)).state = VoiceMouth.useSpeakers ? .on : .off
+        }
+        let wake = add(menu, "Black Screen Instead of Monitor Standby", #selector(toggleDeckWake))
+        wake.state = SleepGuard.enabled ? .on : .off
+        wake.toolTip = "While a deck is open and the monitor is connected, the screen turns black instead of switching off, so a tap on the deck can wake it."
         if Bundle.main.bundlePath.hasSuffix(".app") {
             add(menu, "Open at Login", #selector(toggleLogin)).state = SMAppService.mainApp.status == .enabled ? .on : .off
         }
@@ -125,6 +132,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func openDevice(_ sender: NSMenuItem) { CommandCenter.shared.show(device: sender.representedObject as? String) }
     @objc private func connectDevice() { ConnectWindow.shared.show() }
     @objc private func openCommandCenter() { CommandCenter.shared.show() }
+    @objc private func toggleVoiceSpeakers() { VoiceMouth.useSpeakers.toggle() }
+    @objc private func toggleHeyClaude() { HeyClaude.enabled.toggle(); if !HeyClaude.enabled { heyClaude.stop() } }
+    @objc private func toggleDeckWake() { SleepGuard.enabled.toggle() }
     @objc private func toggleAwake() { MacControls.toggleKeepAwake() }
 
     @objc private func toggleLogin() {

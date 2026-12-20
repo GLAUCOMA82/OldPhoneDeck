@@ -85,6 +85,9 @@ enum Apps {
                     "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
         var seen = Set<String>()
         var out: [[String: String]] = []
+        // Finder lives outside the app folders.
+        let finder = "/System/Library/CoreServices/Finder.app"
+        if fm.fileExists(atPath: finder) { seen.insert("Finder"); out.append(["name": "Finder", "path": finder]) }
         for dir in dirs {
             for item in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where item.hasSuffix(".app") {
                 let name = String(item.dropLast(4))
@@ -92,9 +95,6 @@ enum Apps {
                 out.append(["name": name, "path": dir + "/" + item])
             }
         }
-        // Finder lives outside the app folders, in CoreServices.
-        let finder = "/System/Library/CoreServices/Finder.app"
-        if seen.insert("Finder").inserted, fm.fileExists(atPath: finder) { out.append(["name": "Finder", "path": finder]) }
         return out.sorted { $0["name"]!.localizedCaseInsensitiveCompare($1["name"]!) == .orderedAscending }
     }
 

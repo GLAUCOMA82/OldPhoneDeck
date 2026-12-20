@@ -53,6 +53,14 @@ struct Options {
     }
 }
 
+// Opened as an app, macOS throws the output away: keep it for Show Log (the last run only).
+var outputInfo = stat()
+if fstat(STDOUT_FILENO, &outputInfo) == 0, (outputInfo.st_mode & S_IFMT) == S_IFCHR, isatty(STDOUT_FILENO) == 0 {
+    let log = NSHomeDirectory() + "/.phonedeck/log.txt"
+    try? FileManager.default.createDirectory(atPath: NSHomeDirectory() + "/.phonedeck", withIntermediateDirectories: true)
+    freopen(log, "w", stdout)
+    chmod(log, 0o600)   // it contains the access code
+}
 setvbuf(stdout, nil, _IOLBF, 0)
 let opts = Options(CommandLine.arguments)
 
@@ -141,10 +149,23 @@ phoneMedia.onFrame = { jpeg in
     server.queue.async { for v in cameraViewers.values { v.pushFrame(jpeg) } }
 }
 phoneMedia.start()
+let heyClaude = HeyClaude(tools: .init(act: voiceAction, projects: voiceProjects, screenLocked: {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}), port: opts.port, token: token)
+heyClaude.mouth.phone = { phoneMedia.playOnPhone($0) }
+heyClaude.mouth.hushPhone = { phoneMedia.hushPhone() }
+phoneMedia.onMic = { heyClaude.hear($0) }
+SleepGuard.shared.start()
+let autoSwitch = AutoSwitch(mac: .real(micDevice: opts.micDevice))
+autoSwitch.start {
+    let s = phoneMedia.webcamStatus, on = { (k: String) in s[k] as? Bool ?? false }
+    return (on("camera"), on("cameraLive"), on("mic"), on("micLive"))
+}
 
 let stats = Stats()
 stats.start()
 let music = Music()
+let symbolsScript = MainActor.assumeIsolated { Symbols.script() }   // Apple's icons for the decks
 music.start()
 let weather = Weather(city: opts.city)
 weather.start()
@@ -210,6 +231,9 @@ let routes: (HTTPRequest, HTTPConnection) -> Void = { req, conn in
         let data = (try? Data(contentsOf: webRoot.appendingPathComponent(file))) ?? Data()
         return conn.respond(200, type, data)
     }
+    if req.path == "/symbols.js" {   // SF Symbols drawn by this Mac; load it before deck.js
+        return conn.respond(200, "application/javascript; charset=utf-8", symbolsScript)
+    }
     if req.path == "/concepts" {   // static iPad layout mockups (sample data)
         let html = (try? Data(contentsOf: webRoot.appendingPathComponent("concepts.html"))) ?? Data()
         return conn.respond(200, "text/html; charset=utf-8", html)
@@ -232,6 +256,7 @@ let routes: (HTTPRequest, HTTPConnection) -> Void = { req, conn in
     case ("GET", "/camera.mjpg"):
         let id = ObjectIdentifier(conn)
         conn.onClose = { server.queue.async { cameraViewers[id] = nil } }
+        if let fps = Double(p["fps"] ?? ""), fps >= 1 { conn.frameInterval = 1 / min(fps, 60) }   // old phones ask for fewer
         cameraViewers[id] = conn
         conn.beginMJPEG()
         if let last = phoneMedia.latestFrame { conn.pushFrame(last) }
@@ -254,12 +279,18 @@ let routes: (HTTPRequest, HTTPConnection) -> Void = { req, conn in
         snap["layout"] = Layout.version
         snap["notes"] = notifications.snapshot()
         snap["dark"] = MacControls.darkMode
+        snap["webcam"] = phoneMedia.webcamStatus
+        snap["voice"] = heyClaude.status
+        snap["asleep"] = SleepGuard.shared.asleep
         if let dev = p["dev"], ["classic", "phone", "tablet"].contains(dev) {
+            SleepGuard.shared.deckIsOpen()
             clients[dev] = ["at": Date().timeIntervalSince1970 * 1000, "page": Int(p["page"] ?? "") ?? 0,
                             "w": Int(p["w"] ?? "") ?? 0, "h": Int(p["h"] ?? "") ?? 0]
         }
         if p["full"] == "1" {   // widgets beyond the basics (weather, calendar, Mac controls)
-            snap["controls"] = MacControls.snapshot()
+            var controls = MacControls.snapshot()
+            if controls["volume"] == nil, let v = music.snapshot()["volume"] { controls["volume"] = v }
+            snap["controls"] = controls
             snap["weather"] = weather.snapshot()
             snap["agenda"] = agenda.snapshot()
         }
@@ -397,12 +428,21 @@ let routes: (HTTPRequest, HTTPConnection) -> Void = { req, conn in
     case ("POST", "/control"):
         let value = Double(p["value"] ?? "") ?? 0
         switch p["cmd"] ?? "" {
-        case "volume": MacControls.setVolume(value)
+        case "volume":
+            // Digital outputs (monitor over USB-C/HDMI) have no volume of their own: turn the music player up or down instead.
+            if MacControls.volume() != nil { MacControls.setVolume(value) } else { music.setVolume(value) }
+        case "output":
+            let name = MacControls.nextOutput()
+            return conn.respondJSON(["ok": name != nil, "name": name ?? ""])
         case "brightness": DispatchQueue.global().async { MacControls.setBrightness(value) }
         case "dark": DispatchQueue.global().async { MacControls.toggleDarkMode() }
         case "awake": MacControls.toggleKeepAwake()
         case "micmute": MacControls.toggleMicMute()
-        case "sleepdisplay": DispatchQueue.global().async { _ = Stats.run("/usr/bin/pmset", ["displaysleepnow"], timeout: 5) }
+        case "webcam": phoneMedia.setCamera(value > 0)      // the phone camera and mic, as the Mac's apps get them
+        case "webcammic": phoneMedia.setMic(value > 0)
+        case "webcammiclevel": phoneMedia.setMicLevel(value)
+        case "wake": SleepGuard.shared.wake()
+        case "sleepdisplay": SleepGuard.shared.sleepNow()
         case "screenshot":   // interactive selection on the Mac, saved to the clipboard
             DispatchQueue.global().async { _ = Stats.run("/usr/sbin/screencapture", ["-i", "-c"], timeout: 120) }
         case "leftright", "fill":
@@ -428,6 +468,18 @@ let routes: (HTTPRequest, HTTPConnection) -> Void = { req, conn in
         default: return conn.respond(400, text: "unknown control")
         }
         conn.respondJSON(["ok": true])
+    case ("POST", "/voice"):
+        switch p["cmd"] ?? "" {
+        case "listen": heyClaude.startListening()
+        case "stop": heyClaude.stop()
+        default: return conn.respond(400, text: "unknown command")
+        }
+        conn.respondJSON(["ok": true])
+    case ("POST", "/mcp"):   // Claude's tools while talking (HeyClaude.swift)
+        heyClaude.mcp(req.body) { answer in
+            server.queue.async { if let answer { conn.respond(200, "application/json", answer) } else { conn.respond(202, text: "") } }
+        }
+    case ("GET", "/mcp"): conn.respond(405, text: "")
     case ("POST", "/media"):
         let cmd = p["cmd"] ?? ""
         if cmd == "open" { DispatchQueue.global().async { music.openPlayer() } } else { music.control(cmd) }
@@ -486,6 +538,60 @@ let routes: (HTTPRequest, HTTPConnection) -> Void = { req, conn in
         conn.respond(404, text: "not found")
     }
 }
+// MARK: What Claude can do when you talk to it
+
+/// Folders that are real projects (not the whole home or Documents folder).
+func voiceProjects() -> [String] {
+    Projects.list().compactMap { $0["path"] }.filter { p in
+        p.hasPrefix(NSHomeDirectory() + "/") && [".git", "CLAUDE.md"].contains { FileManager.default.fileExists(atPath: p + "/" + $0) }
+            && ![NSHomeDirectory() + "/Documents", NSHomeDirectory() + "/Desktop"].contains(p)
+    }
+}
+
+func voiceAction(_ tool: String, _ args: [String: Any]) -> String {
+    let value = (args["value"] as? String ?? "").lowercased(), number = Double(value.filter { $0.isNumber || $0 == "." }).map { max(0, min(1, $0 / 100)) }
+    let on = ["on", "true", "yes", "1"].contains(value)
+    switch tool {
+    case "open_app":
+        let want = (args["name"] as? String ?? "").lowercased(), all = Apps.list()
+        guard !want.isEmpty, let app = all.first(where: { $0["name"]!.lowercased() == want }) ?? all.first(where: { $0["name"]!.lowercased().contains(want) }) else { return "No app with that name." }
+        DispatchQueue.main.async { Apps.launch(app["path"]!) }
+        return "Opening \(app["name"]!)."
+    case "deck_status":
+        let events = (agenda.snapshot()["events"] as? [[String: Any]] ?? []).map { e -> [String: Any] in
+            var o = e
+            for k in ["start", "end"] { if let ms = (e[k] as? NSNumber)?.doubleValue { o[k] = Date(timeIntervalSince1970: ms / 1000).formatted(date: .abbreviated, time: .shortened) } }
+            return o
+        }
+        let s: [String: Any] = ["now": Date().formatted(date: .complete, time: .shortened), "music": music.snapshot(), "controls": MacControls.snapshot(),
+                                "weather": weather.snapshot(), "calendar": events, "batteries": stats.snapshot()["batteries"] ?? [], "webcam": phoneMedia.webcamStatus,
+                                "screenAsleep": SleepGuard.shared.asleep, "projects": voiceProjects()]
+        return (try? JSONSerialization.data(withJSONObject: s)).map { String(decoding: $0, as: UTF8.self) } ?? "Not available."
+    default:
+        switch args["action"] as? String ?? "" {
+        case "play_pause": music.control("playpause")
+        case "next_track": music.control("next")
+        case "previous_track": music.control("previous")
+        case "volume":
+            guard let number else { return "Say a number from 0 to 100." }
+            if MacControls.volume() != nil { MacControls.setVolume(number) } else { music.setVolume(number) }
+        case "brightness":
+            guard let number else { return "Say a number from 0 to 100." }
+            MacControls.setBrightness(number)
+        case "dark_mode": if MacControls.darkMode != on { MacControls.toggleDarkMode() }
+        case "webcam": phoneMedia.setCamera(on)
+        case "webcam_mic": phoneMedia.setMic(on)
+        case "monitor_input":
+            guard ["hdmi1", "hdmi2"].contains(value) else { return "Only hdmi1 and hdmi2 work." }
+            return MacControls.setMonitorInput(value) ? "Done." : "The monitor did not take it."
+        case "screen_sleep": SleepGuard.shared.sleepNow()
+        case "screen_wake": SleepGuard.shared.wake()
+        default: return "Unknown action."
+        }
+        return "Done."
+    }
+}
+
 server.advertise(name: "PhoneDeck on \(Host.current().localizedName ?? "Mac")", type: "_phonedeck._tcp")
 server.start(routes)
 // The iPhone 4S over a USB cable, with no Wi-Fi (see USBTunnel.swift): deck on the HTTP port, camera/mic on port + 1.

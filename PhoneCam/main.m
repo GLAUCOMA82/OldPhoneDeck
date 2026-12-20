@@ -6,6 +6,8 @@
 //
 // Wire format, every message: 1 byte type | 4 bytes big-endian length | payload
 //   'H' hello: access token (UTF-8)      'V' video: one JPEG frame      'A' audio: PCM chunk
+//   'P' this phone can play sound; the Mac then sends
+//   'S' 24 kHz mono s16le PCM to play on the loudspeaker (Claude's voice)      'X' stop playing
 //
 // With no Wi-Fi, both travel over the USB cable instead: see "Cable relay" below.
 
@@ -24,14 +26,107 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#pragma mark - Speaker
+
+// Plays what the Mac sends. Everything runs on _work, except the callback that frees played buffers.
+@interface Speaker : NSObject
+- (void)play:(NSData *)pcm;
+- (void)stop;
+@end
+
+@implementation Speaker {
+    dispatch_queue_t _work;
+    AudioQueueRef _out;
+    volatile int32_t _waiting;
+    int _round;
+}
+
+static void SpeakerDone(void *ctx, AudioQueueRef q, AudioQueueBufferRef buf) {
+    Speaker *s = (__bridge Speaker *)ctx;
+    AudioQueueFreeBuffer(q, buf);
+    if (OSAtomicDecrement32(&s->_waiting) == 0) [s restSoon];
+}
+
+- (instancetype)init {
+    if ((self = [super init])) _work = dispatch_queue_create("phonecam.speaker", DISPATCH_QUEUE_SERIAL);
+    return self;
+}
+
+- (void)play:(NSData *)pcm {
+    dispatch_async(_work, ^{
+        if (!pcm.length || (!self->_out && ![self open])) return;
+        AudioQueueBufferRef b;
+        if (AudioQueueAllocateBuffer(self->_out, (UInt32)pcm.length, &b) != noErr) return;
+        [pcm getBytes:b->mAudioData length:pcm.length];   // the old SDK has no memcpy to link to
+        b->mAudioDataByteSize = (UInt32)pcm.length;
+        OSAtomicIncrement32(&self->_waiting);
+        self->_round++;
+        if (AudioQueueEnqueueBuffer(self->_out, b, 0, NULL) != noErr) { AudioQueueFreeBuffer(self->_out, b); OSAtomicDecrement32(&self->_waiting); }
+    });
+}
+
+- (BOOL)open {
+    // The same session the microphone uses, so playing doesn't interrupt it. Without DefaultToSpeaker
+    // the sound would come out of the earpiece.
+    AVAudioSession *s = [AVAudioSession sharedInstance];
+    if (![s.category isEqualToString:AVAudioSessionCategoryPlayAndRecord])
+        [s setCategory:AVAudioSessionCategoryPlayAndRecord
+           withOptions:AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker error:nil];
+    [s setActive:YES error:nil];
+    AudioStreamBasicDescription f = {0};
+    f.mSampleRate = 24000;
+    f.mFormatID = kAudioFormatLinearPCM;
+    f.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    f.mChannelsPerFrame = 1;
+    f.mBitsPerChannel = 16;
+    f.mBytesPerFrame = f.mBytesPerPacket = 2;
+    f.mFramesPerPacket = 1;
+    if (AudioQueueNewOutput(&f, SpeakerDone, (__bridge void *)self, NULL, NULL, 0, &_out) != noErr) { _out = NULL; return NO; }
+    if (AudioQueueStart(_out, NULL) != noErr) { [self close]; return NO; }
+    return YES;
+}
+
+- (void)close {
+    if (!_out) return;
+    AudioQueueRef q = _out;
+    _out = NULL;
+    AudioQueueStop(q, true);
+    AudioQueueDispose(q, true);
+    _waiting = 0;
+}
+
+- (void)stop { dispatch_async(_work, ^{ [self close]; }); }
+
+// Three seconds after the last sound, let the loudspeaker rest.
+- (void)restSoon {
+    dispatch_async(_work, ^{
+        int round = self->_round;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), self->_work, ^{
+            if (round == self->_round && self->_waiting <= 0) [self close];
+        });
+    });
+}
+@end
+
 #pragma mark - Link
 
 @interface Link : NSObject
 @property (nonatomic, readonly) BOOL connected;
+@property (nonatomic, strong) Speaker *speaker;
 - (void)connectToHost:(NSString *)host port:(int)port token:(NSString *)token;
 - (void)sendVideo:(NSData *)jpeg;
 - (void)sendAudio:(NSData *)pcm;
 @end
+
+static BOOL ReadFully(int fd, void *buf, size_t n) {
+    for (size_t got = 0; got < n; ) {
+        ssize_t r = read(fd, (uint8_t *)buf + got, n - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return NO;
+        got += (size_t)r;
+    }
+    return YES;
+}
 
 @implementation Link {
     dispatch_queue_t _queue;
@@ -82,7 +177,24 @@
     _connecting = NO;
     if (fd < 0) { [self retryLater]; return; }
     _fd = fd;
-    if (![self writeType:'H' data:[_token dataUsingEncoding:NSUTF8StringEncoding]]) [self retryLater];
+    if (![self writeType:'H' data:[_token dataUsingEncoding:NSUTF8StringEncoding]]) return;   // it retries by itself
+    if (!self.speaker) return;
+    [self writeType:'P' data:[NSData data]];
+    int in = dup(fd);   // the reader has its own descriptor, so closing the link can't make it read someone else's
+    if (in < 0) return;
+    Speaker *speaker = self.speaker;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        uint8_t head[5];
+        while (ReadFully(in, head, 5)) {
+            uint32_t n = (uint32_t)head[1] << 24 | (uint32_t)head[2] << 16 | (uint32_t)head[3] << 8 | head[4];
+            if (n > 1 << 20) break;
+            NSMutableData *d = [NSMutableData dataWithLength:n];
+            if (!d || (n && !ReadFully(in, d.mutableBytes, n))) break;
+            if (head[0] == 'S') [speaker play:d];
+            else if (head[0] == 'X') [speaker stop];
+        }
+        close(in);
+    });
 }
 
 - (void)retryLater {
@@ -90,7 +202,7 @@
 }
 
 - (void)closeSocket {
-    if (_fd >= 0) { close(_fd); _fd = -1; }
+    if (_fd >= 0) { shutdown(_fd, SHUT_RDWR); close(_fd); _fd = -1; }   // shutdown also ends the reader
 }
 
 // Runs on _queue. Returns NO (and schedules a reconnect) if the socket died.
@@ -523,6 +635,9 @@ static BOOL RelayReady(void) {
 @implementation DeckController {
     UIWebView *_web;
     UIButton *_camBtn, *_micBtn, *_flipBtn, *_setBtn;
+    UIButton *_dotBtn;    // small status dot in the corner; tapping it shows the four buttons
+    UIView *_dot;
+    NSTimer *_hideTimer;
     Link *_link;
     Camera *_camera;
     Mic *_mic;
@@ -539,10 +654,11 @@ static BOOL RelayReady(void) {
 - (UIButton *)button:(NSString *)title action:(SEL)sel {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     [b setTitle:title forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.75];
     b.layer.cornerRadius = 6;
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    [b addTarget:self action:@selector(keepMenu) forControlEvents:UIControlEventTouchDown];
     [self.view addSubview:b];
     return b;
 }
@@ -565,7 +681,19 @@ static BOOL RelayReady(void) {
     _flipBtn = [self button:@"FLIP" action:@selector(flip)];
     _setBtn = [self button:@"SET" action:@selector(settings)];
 
+    for (UIButton *b in [self menuButtons]) b.hidden = YES;
+
+    _dotBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    _dotBtn.accessibilityLabel = @"Camera and microphone";
+    [_dotBtn addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
+    _dot = [UIView new];
+    _dot.userInteractionEnabled = NO;
+    _dot.layer.cornerRadius = 4;
+    [_dotBtn addSubview:_dot];
+    [self.view addSubview:_dotBtn];
+
     _link = [Link new];
+    _link.speaker = [Speaker new];
     _camera = [Camera new]; _camera.link = _link;
     _mic = [Mic new]; _mic.link = _link;
 
@@ -581,15 +709,31 @@ static BOOL RelayReady(void) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    // Small pill buttons along the top-right edge, clear of PhoneDeck's bottom tab bar.
-    CGFloat w = 40, h = 22, x = self.view.bounds.size.width - w - 4;
-    NSArray *buttons = @[_camBtn, _micBtn, _flipBtn, _setBtn];
+    // The dot sits in the header's empty corner, with a finger-sized area around it. The buttons open in a row
+    // to its left, over the header only, so they never cover a tile.
+    CGFloat area = 40, w = 58, h = 34, right = self.view.bounds.size.width - area;
+    _dotBtn.frame = CGRectMake(right, 0, area, area);
+    _dot.frame = CGRectMake(area - 11, 3, 8, 8);
+    NSArray *buttons = [self menuButtons];
     for (NSUInteger i = 0; i < buttons.count; i++)
-        [buttons[i] setFrame:CGRectMake(x, 4 + i * (h + 4), w, h)];
+        [buttons[i] setFrame:CGRectMake(right - (buttons.count - i) * (w + 6), 3, w, h)];
     UIInterfaceOrientation o = [UIApplication sharedApplication].statusBarOrientation;
     _camera.orientation = o == UIInterfaceOrientationLandscapeLeft ? AVCaptureVideoOrientationLandscapeLeft
                                                                    : AVCaptureVideoOrientationLandscapeRight;
 }
+
+- (NSArray *)menuButtons { return @[_camBtn, _micBtn, _flipBtn, _setBtn]; }
+
+- (void)showMenu:(BOOL)show {
+    for (UIButton *b in [self menuButtons]) b.hidden = !show;
+    [_hideTimer invalidate];
+    _hideTimer = show ? [NSTimer scheduledTimerWithTimeInterval:5 target:self selector:@selector(hideMenu)
+                                                       userInfo:nil repeats:NO] : nil;
+}
+
+- (void)hideMenu { [self showMenu:NO]; }
+- (void)toggleMenu { [self showMenu:_camBtn.hidden]; }
+- (void)keepMenu { [self showMenu:YES]; }   // using a button restarts the five seconds
 
 - (void)loadDeck {
     NSURL *url = [NSURL URLWithString:[self deckURL]];
@@ -625,11 +769,13 @@ static BOOL RelayReady(void) {
 
 - (void)refreshButtons {
     UIColor *on = [UIColor colorWithRed:0.04 green:0.52 blue:1 alpha:0.9];
-    UIColor *off = [UIColor colorWithWhite:0.1 alpha:0.75];
+    UIColor *off = [UIColor colorWithWhite:0.1 alpha:0.9];
     UIColor *warn = [UIColor colorWithRed:0.8 green:0.3 blue:0.1 alpha:0.9];
     BOOL linked = _link.connected;
     _camBtn.backgroundColor = _camera.running ? (linked ? on : warn) : off;
     _micBtn.backgroundColor = _mic.running ? (linked ? on : warn) : off;
+    BOOL live = _camera.running || _mic.running;
+    _dot.backgroundColor = live ? (linked ? on : warn) : [UIColor colorWithWhite:0.45 alpha:1];
     // Cable plugged in or pulled: after two seconds in the new state, reload through the other route.
     if (RelayReady() != _onCable) { if (++_cableChanged >= 2) [self loadDeck]; }
     else _cableChanged = 0;
@@ -653,6 +799,7 @@ static BOOL RelayReady(void) {
 - (void)switchMic:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     NSString *name = [_mic useNextSource];
+    [self keepMenu];
     if (!name) return;
     NSString *shortName = [(name.length > 5 ? [name substringToIndex:5] : name) uppercaseString];
     [_micBtn setTitle:shortName forState:UIControlStateNormal];

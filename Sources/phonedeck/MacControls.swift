@@ -72,6 +72,85 @@ enum MacControls {
         AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &v)
     }
 
+    // MARK: Output switching
+
+    private static func transport(_ dev: AudioDeviceID) -> UInt32 {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var t = UInt32(0), size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &t) == noErr ? t : 0
+    }
+
+    /// Moves the Mac's sound to the next real output (monitor, speakers, USB, Bluetooth…), skipping virtual devices
+    /// such as BlackHole. Returns the new output's name, or nil when there is nothing to switch to.
+    static func nextOutput() -> String? {
+        let real = [kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeHDMI,
+                    kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeThunderbolt]
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr else { return nil }
+        var all = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &all) == noErr else { return nil }
+        let outputs = all.filter { dev in
+            var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeOutput,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var n = UInt32(0)
+            return real.contains(transport(dev)) && AudioObjectGetPropertyDataSize(dev, &streams, 0, nil, &n) == noErr && n > 0
+        }
+        guard let first = outputs.first else { return nil }
+        let current = defaultDevice(input: false).flatMap { outputs.firstIndex(of: $0) }
+        var next = current.map { outputs[($0 + 1) % outputs.count] } ?? first
+        if let current, outputs[current] == next { return nil }
+        var def = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal,
+                                             mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectSetPropertyData(system, &def, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &next) == noErr else { return nil }
+        var nameAddr = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+        var name: Unmanaged<CFString>?
+        var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(next, &nameAddr, 0, nil, &nameSize, &name) == noErr, let name else { return "Output switched" }
+        return name.takeRetainedValue() as String
+    }
+
+    // MARK: Input switching (the phone's mic, see AutoSwitch)
+
+    private static func text(_ dev: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var s: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &s) == noErr ? s?.takeRetainedValue() as String? : nil
+    }
+
+    /// Every device that can record. UIDs stay the same when a device is unplugged and comes back; device ids don't.
+    static func inputs() -> [(id: AudioDeviceID, uid: String, name: String, builtIn: Bool)] {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr else { return [] }
+        var all = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &all) == noErr else { return [] }
+        return all.compactMap { dev in
+            var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var n = UInt32(0)
+            guard AudioObjectGetPropertyDataSize(dev, &streams, 0, nil, &n) == noErr, n > 0,
+                  let uid = text(dev, kAudioDevicePropertyDeviceUID), let name = text(dev, kAudioObjectPropertyName) else { return nil }
+            return (dev, uid, name, transport(dev) == kAudioDeviceTransportTypeBuiltIn)
+        }
+    }
+
+    static var defaultInputUID: String? { defaultDevice(input: true).flatMap { text($0, kAudioDevicePropertyDeviceUID) } }
+
+    static func setDefaultInput(uid: String) -> Bool {
+        guard var dev = inputs().first(where: { $0.uid == uid })?.id else { return false }
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &dev) == noErr
+    }
+
     private static var micVolumeBeforeMute: Double?
     static var micMuted: Bool { (volume(input: true) ?? 1) < 0.01 }
     static func toggleMicMute() {
@@ -120,6 +199,20 @@ enum MacControls {
         }
     }
 
+    // Sleep mode: the backlight at its minimum, and back. The old value is kept on disk until it is restored, so it also
+    // comes back after a crash. If it isn't known, the brightness is left alone.
+    private static let dimKey = "monitorBrightnessBeforeSleep"
+    static func dimMonitor() {
+        let saved = (try? String(contentsOf: brightnessFile, encoding: .utf8)).flatMap { Double($0) }.map { Int($0 * 100) }
+        guard UserDefaults.standard.object(forKey: dimKey) == nil, let now = ddcRead(vcp: 0x10).map({ Int($0) }) ?? saved else { return }
+        UserDefaults.standard.set(now, forKey: dimKey)
+        ddcWrite(vcp: 0x10, value: 0, repeats: 2)
+    }
+    static func undimMonitor() {
+        guard let before = UserDefaults.standard.object(forKey: dimKey) as? Int else { return }
+        if ddcWrite(vcp: 0x10, value: UInt16(max(0, min(100, before))), repeats: 2) { UserDefaults.standard.removeObject(forKey: dimKey) }
+    }
+
     /// Sends one DDC/CI "set VCP feature" command to the external monitor. False when there is no monitor or the write fails.
     @discardableResult
     private static func ddcWrite(vcp: UInt8, value: UInt16, repeats: Int = 1) -> Bool {
@@ -137,16 +230,59 @@ enum MacControls {
     }
 
     // MARK: Monitor input
-    // DDC/CI VCP code 0x60. The values are the ones the MSI MD271UL lists in its capabilities string
-    // (60(11 12 0F 10)); it has one DisplayPort socket, so "DisplayPort 2" (0x10) is its USB-C input.
-    // Other monitors may use different values, often 0x1B for USB-C.
+    // DDC/CI VCP code 0x60. The MSI MD271UL ignores the standard codes its capabilities string lists
+    // (60(11 12 0F 10)) and uses its own numbering instead, found with tools/map-inputs.sh: 5 = HDMI 1,
+    // 6 = HDMI 2. It reports 8 while showing USB-C. Once it shows another input it stops answering the Mac
+    // altogether, so switching back to USB-C from here can't work; with the monitor's Auto Scan on, it returns
+    // to the Mac by itself when the other device turns off. The DisplayPort code is not known (nothing is
+    // plugged in there); tools/map-inputs.sh found 7, 9, 10 and 11 also do something.
 
-    static let monitorInputs: [String: UInt16] = ["hdmi1": 0x11, "hdmi2": 0x12, "dp": 0x0F, "usbc": 0x10]
+    static let monitorInputs: [String: UInt16] = ["hdmi1": 5, "hdmi2": 6, "dp": 0x0F, "usbc": 8]
 
     /// Switches the external monitor to `name` (a key of `monitorInputs`). False when the name is unknown or no monitor took the command.
+    /// Every request is logged to ~/.phonedeck/input.log with the monitor's reported input before and after,
+    /// which shows whether a tap arrived, whether the monitor took it, and whether it switched back by itself.
     static func setMonitorInput(_ name: String) -> Bool {
-        guard let code = monitorInputs[name] else { return false }
-        return ddcWrite(vcp: 0x60, value: code, repeats: 2)
+        guard let code = monitorInputs[name] else { inputLog("\(name): unknown input"); return false }
+        let before = ddcRead(vcp: 0x60)
+        let ok = ddcWrite(vcp: 0x60, value: code, repeats: 2)
+        inputLog(String(format: "%@ (%d): write %@, monitor input before %@", name, code, ok ? "ok" : "FAILED", hex(before)))
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1) { inputLog("  after 1 s: \(hex(ddcRead(vcp: 0x60)))") }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { inputLog("  after 5 s: \(hex(ddcRead(vcp: 0x60)))") }
+        return ok
+    }
+
+    private static func hex(_ v: UInt16?) -> String { v.map { String(format: "0x%02X", $0) } ?? "unreadable" }
+
+    private static let inputLogFile = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".phonedeck/input.log")
+    private static let inputLogLock = NSLock()
+    private static func inputLog(_ line: String) {
+        let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withTime, .withColonSeparatorInTime])
+        inputLogLock.lock(); defer { inputLogLock.unlock() }
+        let data = Data("\(stamp) \(line)\n".utf8)
+        if let h = try? FileHandle(forWritingTo: inputLogFile) { h.seekToEndOfFile(); h.write(data); try? h.close() }
+        else { try? data.write(to: inputLogFile) }
+    }
+
+    private typealias AVRead = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
+
+    /// Reads a VCP value from the external monitor (current value), or nil if it gives no valid answer.
+    static func ddcRead(vcp: UInt8) -> UInt16? {
+        guard let service = externalAVService(), let iokit,
+              let wsym = dlsym(iokit, "IOAVServiceWriteI2C"), let rsym = dlsym(iokit, "IOAVServiceReadI2C") else { return nil }
+        let write = unsafeBitCast(wsym, to: AVWrite.self), read = unsafeBitCast(rsym, to: AVRead.self)
+        for _ in 0..<5 {
+            var q: [UInt8] = [0x82, 0x01, vcp, 0]
+            q[3] = 0x6E ^ 0x51 ^ q[0] ^ q[1] ^ q[2]
+            guard q.withUnsafeMutableBytes({ write(service, 0x37, 0x51, $0.baseAddress!, 4) }) == KERN_SUCCESS else { usleep(100_000); continue }
+            usleep(60_000)
+            var b = [UInt8](repeating: 0, count: 12)
+            guard b.withUnsafeMutableBytes({ read(service, 0x37, 0x51, $0.baseAddress!, 12) }) == KERN_SUCCESS else { usleep(100_000); continue }
+            // Reply: 6E 88 02 <result> <vcp> <type> <maxH> <maxL> <curH> <curL> <checksum>
+            if b[2] == 0x02, b[3] == 0, b[4] == vcp { return UInt16(b[8]) << 8 | UInt16(b[9]) }
+            usleep(100_000)
+        }
+        return nil
     }
 
     private static var cachedService: CFTypeRef?

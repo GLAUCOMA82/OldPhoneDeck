@@ -262,6 +262,7 @@
 </div>
 <div id="toast"></div>
 
+<script src="/symbols.js"></script>
 <script src="/deck.js"></script>
 <script>
 "use strict";
@@ -278,6 +279,7 @@ const DEVICE_ICON = {
   phone: '<rect x="3" y="7" width="18" height="10" rx="3"/><path d="M5.5 10.5v3"/>',
   tablet: '<rect x="2" y="5" width="20" height="14" rx="2"/>',
 };
+{ const sf = { classic: 'd_classic', phone: 'd_modern', tablet: 'd_tablet' }; for (const k in sf) if (PD.SF[sf[k]]) DEVICE_ICON[k] = PD.SF[sf[k]]; }
 const DEVICE_NAMES = { classic: 'iPhone 4S', phone: 'iPhone 17', tablet: 'iPad mini' };
 
 let layout = null, kind = localStorage.getItem('cc-kind') || 'classic', pageIdx = 0, sel = null, deck = null, clients = {}, info = {};
@@ -584,7 +586,7 @@ function renderInspector() {
   box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">${isW ? `<span class="wglyph" style="background:${def.tint}">${glyph(def.g, '')}</span>` : ''}<h4 style="margin:0">${PD.esc(itemName(it))}</h4></div><p>${PD.esc(desc)}${def && def.modern ? ' Works on the iPhone 17 and iPad.' : ''}</p>
     ${isW ? `<div class="lab">Size</div><div class="sizes">${PD.SIZE_ORDER.map(s => {
       const [w, h] = PD.SIZES[s];
-      return `<div class="sz ${it.s === s ? 'on' : ''} ${def.sizes.includes(s) ? '' : 'no'}" data-s="${s}"><div style="width:${w * 8}px;height:${h * 8}px"></div>${PD.SIZE_NAMES[s]}<br><span style="color:var(--dim)">${w}×${h}</span></div>`;
+      return `<div class="sz ${it.s === s ? 'on' : ''} ${def.sizes.includes(s) ? '' : 'no'}" data-s="${s}"><div style="width:${Math.min(w, 6) * 8}px;height:${Math.min(h, 4) * 8}px"></div>${PD.SIZE_NAMES[s]}<br><span style="color:var(--dim)">${PD.sizeText(s)}</span></div>`;
     }).join('')}</div>` : ''}
     <div class="lab">Position</div>
     ${sel.zone === 'page' ? `<div class="row nudge"><button class="btn" data-d="-1,0" title="Left">←</button><button class="btn" data-d="0,-1" title="Up">↑</button><button class="btn" data-d="0,1" title="Down">↓</button><button class="btn" data-d="1,0" title="Right">→</button></div>
@@ -640,7 +642,7 @@ function renderLib() {
       if (q && !(w.label + ' ' + w.desc).toLowerCase().includes(q)) return; n++;
       const def = w.sizes.includes('m') ? 'm' : w.sizes[0];
       const el = libItem(`<span class="wglyph" style="background:${w.tint}">${glyph(w.g, '')}</span><div class="grow"><b>${w.label}</b><small>${w.desc}${w.modern ? ' (iPhone 17 / iPad)' : ''}</small>
-        <div class="szs">${w.sizes.split('').map(s => `<em data-s="${s}" title="Add ${PD.SIZE_NAMES[s]} (${PD.SIZES[s].join('×')})">${PD.SIZE_NAMES[s]}</em>`).join('')}</div></div>`, { t: 'w', w: k, s: def }, 'wi');
+        <div class="szs">${w.sizes.split('').map(s => `<em data-s="${s}" title="Add ${PD.SIZE_NAMES[s]} (${PD.sizeText(s)})">${PD.SIZE_NAMES[s]}</em>`).join('')}</div></div>`, { t: 'w', w: k, s: def }, 'wi');
       el.querySelectorAll('em').forEach(m => m.onclick = () => addItem({ t: 'w', w: k, s: m.dataset.s }));
       grid.appendChild(el);
     });
